@@ -1,6 +1,7 @@
 use itertools::{izip, Itertools};
-use std::cell::{RefMut, RefCell};
+use std::cell::RefCell;
 use rand::Rng;
+use tracing::instrument;
 
 use feanor_math::integer::IntegerRingStore;
 use feanor_math::field::Field;
@@ -19,9 +20,9 @@ use crate::{
     r1cs::R1CS,
     util::{gen_random, Coeff, CoeffRing, ZZbig},
     multilinear::{
-        sumcheck::{Sumcheck, SumcheckBase},
-        MultilinearBasis, MultilinearBasisEvals,
-        evals_to_coeffs_inplace, evaluate_at_fromcoeff
+        sumcheck::{Sumcheck, SumcheckBase, SumcheckProof, ProductSumcheckBase},
+        MultilinearBasis, MultilinearWeight,
+        evals_to_coeffs_inplace, evaluate_at_fromevals
     }
 };
 
@@ -37,6 +38,16 @@ pub struct SpartanPIOP<'a, PCS: MultilinearPCS<'a>>
     pcs: PCS,
     zcoeff: Option<Vec<Coeff<PCS::Poly>>>,
     com: Option<PCS::C>
+}
+
+// the transcripts of the rowcheck and the lincheck, and the opening of z at the point the lincheck
+// ends in
+pub struct SpartanProof<'a, PCS: MultilinearPCS<'a>>
+    where CoeffRing<PCS::Poly>: RingStore<Type: Field>
+{
+    pub rowcheck: SumcheckProof<CoeffRing<PCS::Poly>, 2>,
+    pub lincheck: SumcheckProof<CoeffRing<PCS::Poly>, 1>,
+    pub opening: PCS::P
 }
 
 impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
@@ -146,21 +157,80 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         let (r1cs, zA, zB, zC) = R1CS::random_from(field, rng, &z, 1 << vcrows);
         SpartanPIOP::new_extra(field, z, r1cs, zA, zB, zC, Some(ver_rep))
     }
-}
 
-impl<'a, PCS> SpartanPIOP<'a, PCS>
-    where PCS: MultilinearPCS<'a>, CoeffRing<PCS::Poly>: RingStore<Type: Field + FiniteRing>
-{
-    pub fn execute(&'a self) -> bool {
-        let rowchecksum = self.field().zero();
+    // the prover: the rowcheck, which leaves the claims on zA, zB and zC at rX; the lincheck of a
+    // random combination of these with rA, rB and rC; and the opening of z at the point rY the
+    // lincheck ends in (as BlindSpartanPIOP::prove)
+    #[instrument(skip_all)]
+    pub fn prove(&'a self) -> SpartanProof<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>> {
+        let field = self.field();
+
+        // the challenges are simulated by the seeded randomness of the PCS, which the verifier
+        // resets as well
+        self.reset_fs();
         let rowcheck = SpartanRowcheck::for_piop(self);
-        if let Some(rX) = rowcheck.execute(rowchecksum) {
-            // println!("SpartanRowcheck complete!");
-            rowcheck.check_eval(rX)
-        } else { false }
+        let (rX, rowproof) = rowcheck.prove(Some(field.zero()));
+        let [rA, rB, rC] = Self::draw_combination(rowcheck.get_base());
+
+        let [vA, vB, vC] = core::array::from_fn(|k| field.clone_el(&rowproof.claimed[k]));
+        let linchecksum = SpartanLincheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+            ::compute_start(field, &rA[0], &rB[0], &rC[0], vA, vB, vC);
+        let lincheck = SpartanLincheck::for_piop(self, &rA, &rB, &rC, rX);
+        let (rY, linproof) = lincheck.prove(Some(linchecksum));
+
+        // TODO: with a WeightedMultilinearPCS (e.g. WhirPCS), the lincheck and this opening of z
+        // collapse into a single weighted_eval of z with the weight M (as a MultilinearBasisEvals of
+        // get_zM, or a sparse weight evaluating the R1CS matrices at (r_X, .))
+        let y = field.clone_el(&linproof.claimed[1]);
+        let opening = self.pcs.eval(self.com.as_ref().unwrap(), rY, y, self.zcoeff.as_deref(),
+            Some(&self.z));
+        SpartanProof { rowcheck: rowproof, lincheck: linproof, opening }
+    }
+
+    // the verifier: replays the challenges of the prover, checks both sumchecks, the claim on M
+    // against the R1CS, and the opening of z (as BlindSpartanPIOP::verify)
+    #[instrument(skip_all)]
+    pub fn verify(&'a self, proof: SpartanProof<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>)
+        -> bool
+    {
+        let field = self.field();
+
+        self.reset_fs();
+        let rowbase = SpartanRowcheckBase::for_piop(self);
+        let Some((rX, v)) = SpartanRowcheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+            ::verify(&rowbase, field.zero(), &proof.rowcheck) else { return false };
+        let [rA, rB, rC] = Self::draw_combination(&rowbase);
+
+        let [vA, vB, vC] = v.try_into().ok().unwrap();
+        let sum = SpartanLincheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+            ::compute_start(field, &rA[0], &rB[0], &rC[0], vA, vB, vC);
+        let linbase = SpartanLincheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+            ::base_for_piop(self);
+        let Some((rY, w)) = SpartanLincheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+            ::verify(&linbase, sum, &proof.lincheck) else { return false };
+
+        // the claim on M is the combination of the matrices at (rX, rY), which the verifier
+        // computes from the R1CS
+        let M = SpartanLincheck::get_zM(self, &rA, &rB, &rC,
+            rX.iter().map(|el| field.clone_el(el)).collect());
+        let [wM, wz] = w.try_into().ok().unwrap();
+        field.eq_el(&wM, &evaluate_at_fromevals(field, self.varcount_cols(), &rY, &M).pop().unwrap()) &&
+            self.pcs.verify(self.com.as_ref().unwrap(), &rY, wz, self.zcoeff.as_deref().unwrap(),
+                proof.opening)
+    }
+
+    pub fn execute(&'a self) -> bool {
+        let proof = self.prove();
+        self.verify(proof)
+    }
+
+    // the challenges rA, rB and rC of the combination of the claims of the rowcheck
+    fn draw_combination(base: &SpartanRowcheckBase<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>)
+        -> [Vec<El<F>>; 3]
+    {
+        core::array::from_fn(|_| vec![base.get_challenge()])
     }
 }
-
 
 pub struct SpartanRowcheckBase<'a, PCS: MultilinearPCS<'a>> {
     piop: &'a SpartanPIOP<'a, PCS>,
@@ -201,23 +271,8 @@ impl<'a, PCS> SumcheckBase<3> for SpartanRowcheckBase<'a, PCS>
         [-1, 2]
     }
 
-    fn get_scalars<'d, 'c>(&'c self, challs: &'d [El<Self::F>])
-        -> impl Iterator<Item = (El<Self::F>, El<Self::F>)> + 'd
-        where 'c: 'd
-    {
-        let field = self.piop.field();
-        let vc = self.varcount();
-        let i = challs.len();
-        let zero = field.zero();
-        let tmp = MultilinearBasis::new(field, &self.tau[(vc - i)..]).evaluate(challs);
-        let taudmini = if i < vc { &self.tau[vc - i - 1] } else { &zero };
-        let cz = field.mul_ref_fst(&tmp, field.sub_ref_snd(field.one(), taudmini));
-        let co = field.mul_ref_snd(tmp, taudmini);
-        let eq = MultilinearBasisEvals::new(field, &self.tau[..(vc - i).saturating_sub(1)]);
-        eq.map(move |eqi| (
-            field.mul_ref(&cz, &eqi),
-            field.mul_ref_fst(&co, eqi)
-        ))
+    fn get_weight(&self) -> Option<Box<dyn MultilinearWeight<Self::F> + '_>> {
+        Some(Box::new(MultilinearBasis::new(self.piop.field(), &self.tau)))
     }
 }
 
@@ -242,10 +297,6 @@ impl<'a, PCS: MultilinearPCS<'a>> SpartanRowcheck<'a, PCS>
     pub fn base(&self) -> &SpartanRowcheckBase<'a, PCS> {
         &self.base
     }
-
-    // pub fn move_out(self) -> SpartanPIOP<'a, PCS> {
-    //     self.base.piop
-    // }
 }
 
 impl<'a, PCS> Sumcheck<3, 3> for SpartanRowcheck<'a, PCS>
@@ -270,77 +321,12 @@ impl<'a, PCS> Sumcheck<3, 3> for SpartanRowcheck<'a, PCS>
     fn compute_term(ring: &CoeffRing<PCS::Poly>, at: [&Coeff<PCS::Poly>; 3], scalar: &Coeff<PCS::Poly>) -> Coeff<PCS::Poly> {
         ring.mul_ref_fst(&scalar, ring.sub_ref_snd(ring.mul_ref(at[0], at[1]), at[2]))
     }
-
-    fn check_eval(&self, rX: Vec<Coeff<PCS::Poly>>) -> bool {
-        let rA = self.get_base().get_challenge();
-        let rB = self.get_base().get_challenge();
-        let rC = self.get_base().get_challenge();
-        let linchecksum = {
-            let ws = self.get_workspace();
-            let mut wsmut: [RefMut<'_, _>; 3] = core::array::from_fn(|i| ws[i].borrow_mut());
-            SpartanLincheck::<PCS>::compute_start(self.base.field(), &rA, &rB, &rC,
-                wsmut[0].pop().unwrap(), wsmut[1].pop().unwrap(), wsmut[2].pop().unwrap())
-        };
-        let lincheck = SpartanLincheck::for_piop(self.base.piop, &[rA], &[rB], &[rC], rX);
-        if let Some(rY) = lincheck.execute(linchecksum) {
-            // println!("SpartanLincheck complete!");
-            lincheck.check_eval(rY)
-        } else { false }
-    }
-}
-
-
-pub struct SpartanLincheckBase<'a, PCS: MultilinearPCS<'a>>
-{
-    piop: &'a SpartanPIOP<'a, PCS>
-}
-
-impl<'a, PCS:MultilinearPCS<'a>> SpartanLincheckBase<'a, PCS>
-{
-    pub fn for_piop(piop: &'a SpartanPIOP<'a, PCS>) -> Self
-    {
-        Self { piop }
-    }
-
-    pub fn piop(&self) -> &SpartanPIOP<'a, PCS> {
-        &self.piop
-    }
-}
-
-impl<'a, PCS> SumcheckBase<2> for SpartanLincheckBase<'a, PCS>
-    where PCS: MultilinearPCS<'a>, CoeffRing<PCS::Poly>: RingStore<Type: Field + FiniteRing>
-{
-    type F = CoeffRing<PCS::Poly>;
-
-    fn field(&self) -> &Self::F {
-        self.piop.field()
-    }
-
-    fn varcount(&self) -> usize {
-        self.piop.varcount_cols()
-    }
-
-    fn get_challenge(&self) -> El<Self::F> {
-        self.piop.pcs.get_challenge()
-    }
-
-    fn get_other_eval_points(&self) -> [i32; 1] {
-        [-1]
-    }
-
-    fn get_scalars<'c, 'd>(&'d self, challs: &'c [El<Self::F>])
-        -> impl Iterator<Item = (El<Self::F>, El<Self::F>)> + 'c
-        where 'd: 'c
-    {
-        let field = self.piop.field();
-        (0..(1 << (self.varcount() - challs.len()).saturating_sub(1))).map(|_|
-            (field.one(), field.one()))
-    }
 }
 
 pub struct SpartanLincheck<'a, PCS: MultilinearPCS<'a>>
 {
-    base: SpartanLincheckBase<'a, PCS>,
+    piop: &'a SpartanPIOP<'a, PCS>,
+    base: ProductSumcheckBase<'a, CoeffRing<PCS::Poly>>,
     M: Vec<Coeff<PCS::Poly>>,
     wsM: RefCell<Vec<Coeff<PCS::Poly>>>,
     wsz: RefCell<Vec<Coeff<PCS::Poly>>>
@@ -355,8 +341,17 @@ impl<'a, PCS> SpartanLincheck<'a, PCS>
     {
         // TODO: can we avoid having to store M for duration 'a ?
         let M = SpartanLincheck::get_zM(&piop, rA, rB, rC, rX);
-        let base = SpartanLincheckBase::for_piop(piop);
-        Self { base, M, wsM: RefCell::default(), wsz: RefCell::default() }
+        let base = SpartanLincheck::base_for_piop(piop);
+        Self { piop, base, M, wsM: RefCell::default(), wsz: RefCell::default() }
+    }
+
+    // the base of the lincheck, the product sumcheck sum_y M(y) z(y) over the column variables,
+    // whose challenges are drawn by the PCS
+    pub fn base_for_piop(piop: &'a SpartanPIOP<'a, PCS>)
+        -> ProductSumcheckBase<'a, CoeffRing<PCS::Poly>>
+    {
+        ProductSumcheckBase::with_challenges(piop.field(), piop.varcount_cols(),
+            move || piop.pcs.get_challenge())
     }
 
     pub fn get_zM(piop: &SpartanPIOP<'a, PCS>, rA: &[Coeff<PCS::Poly>], rB: &[Coeff<PCS::Poly>],
@@ -385,16 +380,12 @@ impl<'a, PCS> SpartanLincheck<'a, PCS>
         ring.add(ring.mul_ref_fst(rA, vA),
             ring.add(ring.mul_ref_fst(rB, vB), ring.mul_ref_fst(rC, vC)))
     }
-
-    // pub fn get_wsM(&self) -> &RefCell<Vec<Coeff<PCS::Poly>>> {
-    //     &self.wsM
-    // }
 }
 
 impl<'a, PCS> Sumcheck<2, 2> for SpartanLincheck<'a, PCS>
     where PCS: MultilinearPCS<'a>, CoeffRing<PCS::Poly>: RingStore<Type: Field + FiniteRing>
 {
-    type SCB = SpartanLincheckBase<'a, PCS>;
+    type SCB = ProductSumcheckBase<'a, CoeffRing<PCS::Poly>>;
 
     fn TE() -> bool { true } // TODO: make generic const?
 
@@ -403,7 +394,7 @@ impl<'a, PCS> Sumcheck<2, 2> for SpartanLincheck<'a, PCS>
     }
 
     fn get_reference(&self) -> [&[Coeff<PCS::Poly>]; 2] {
-        [&self.M, &self.base.piop.z]
+        [&self.M, &self.piop.z]
     }
 
     fn get_workspace(&self) -> [&RefCell<Vec<Coeff<PCS::Poly>>>; 2] {
@@ -412,28 +403,6 @@ impl<'a, PCS> Sumcheck<2, 2> for SpartanLincheck<'a, PCS>
 
     fn compute_term(ring: &CoeffRing<PCS::Poly>, at: [&Coeff<PCS::Poly>; 2], _scalar: &Coeff<PCS::Poly>) -> Coeff<PCS::Poly> {
         ring.mul_ref(at[0], at[1])
-    }
-
-    fn check_eval(&self, rX: Vec<Coeff<PCS::Poly>>) -> bool {
-        // TODO: check _evalM
-        let ring = self.base.field();
-        let y = {
-            let [_evalM, evalz] = self.get_workspace();
-            let evalzref = evalz.borrow();
-            debug_assert!(evalzref.len() == 1);
-            ring.clone_el(&evalzref[0])
-        };
-        let zcoeff = self.base.piop.zcoeff.as_ref().unwrap();
-        let com = self.base.piop.com.as_ref().unwrap();
-        {
-            let ev = evaluate_at_fromcoeff(ring, self.base.varcount(), &rX, zcoeff);
-            debug_assert!(ring.eq_el(&y, &ev[0]));
-        }
-        let clonedrX = rX.iter().map(|el| ring.clone_el(el)).collect_vec();
-        let proof = self.base.piop.pcs.eval(com, rX,
-            ring.clone_el(&y), Some(zcoeff), Some(&self.base.piop.z));
-        let clonedy = ring.clone_el(&y);
-        self.base.piop.pcs.verify(com, &clonedrX, clonedy, zcoeff, proof)
     }
 }
 
@@ -460,5 +429,31 @@ mod tests {
                 = SpartanPIOP::random(&field, &mut rng, N, N+1, VREP);
 
         assert!(spartan.execute());
+    }
+
+    // one entry of zC violates the R1CS, which the rowcheck catches; and a tampered final claim of
+    // the lincheck is rejected
+    #[test]
+    fn test_spartan_reject() {
+
+        let field = Zn::new(65537).as_field().ok().unwrap();
+        let mut rng = rand::rng();
+
+        let N = 8;
+
+        let z = crate::util::gen_random(&field, &mut rng, 1 << N);
+        let (r1cs, zA, zB, mut zC) = R1CS::random_from(&field, &mut rng, &z, 1 << N);
+        field.add_assign(&mut zC[0], field.one());
+        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_, RSFoldableCode<_>,
+            crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<_>>>
+                = SpartanPIOP::new_extra(&field, z, r1cs, zA, zB, zC, Some(VREP));
+        assert!(!spartan.execute());
+
+        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_, RSFoldableCode<_>,
+            crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<_>>>
+                = SpartanPIOP::random(&field, &mut rng, N, N, VREP);
+        let mut proof = spartan.prove();
+        field.add_assign(&mut proof.lincheck.claimed[0], field.one());
+        assert!(!spartan.verify(proof));
     }
 }

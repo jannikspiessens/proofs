@@ -12,8 +12,9 @@ use feanor_math::rings::multivariate::{
 };
 
 use crate::multilinear::{
+    MultilinearWeight,
     sum_over_hypercube, evaluate_at_fromevals_inplace,
-    MultilinearBasisEvals, evaluate_at_fromevals
+    MultilinearBasisIter, evaluate_at_fromevals
 };
 
 
@@ -125,9 +126,28 @@ pub trait SumcheckBase<const D: usize>
     fn varcount(&self) -> usize;
     fn get_challenge(&self) -> El<Self::F>;
     fn get_other_eval_points(&self) -> [i32; D - 1];
-    fn get_scalars<'b, 'c>(&'c self, challs: &'b [El<Self::F>])
-        -> impl Iterator<Item = (El<Self::F>, El<Self::F>)> + 'b
-        where 'c: 'b;
+
+    // the multilinear weight w of the sumcheck, whose values are the scalars of
+    // Sumcheck::compute_term (see scalar_pairs), or None if w = 1. compute_round extrapolates the
+    // scalars linearly in the current variable, which is why there is a single weight
+    fn get_weight(&self) -> Option<Box<dyn MultilinearWeight<Self::F> + '_>>;
+}
+
+
+// the transcript of the prover: one round polynomial per round, and the final evaluations of the
+// workspaces
+pub struct SumcheckProof<F: RingStore<Type: Field>, const M: usize> {
+    pub msgs: Vec<PolyEvals<F, M>>,
+    pub claimed: Vec<El<F>>
+}
+
+impl<F: RingStore<Type: Field>, const M: usize> SumcheckProof<F, M> {
+    pub fn clone(&self, field: &F) -> Self {
+        Self {
+            msgs: self.msgs.iter().map(|h| h.clone(field)).collect(),
+            claimed: self.claimed.iter().map(|el| field.clone_el(el)).collect()
+        }
+    }
 }
 
 
@@ -151,10 +171,35 @@ pub trait Sumcheck<const D: usize, const N: usize>
 
     fn get_workspace(&self) -> [&RefCell<Vec<El<SCF<Self,D,N>>>>; N];
 
+    // folds the workspaces with the latest challenge challs[0], where logsize is the log of their
+    // length before folding; after the first challenge the references are folded instead
+    fn fold_workspaces(&self, challs: &[El<SCF<Self,D,N>>], logsize: usize) {
+        let field = self.get_base().field();
+        let first = challs.len() == 1;
+        self.get_workspace().iter().enumerate().for_each(|(k, ws)| {
+            let mut wsmut = ws.borrow_mut();
+            if first {
+                let refs = self.get_reference(); // only call this for the first challenge
+                *wsmut = evaluate_at_fromevals(field, logsize, &challs[..1], refs[k]);
+            } else {
+                debug_assert!(wsmut.len() == 1 << logsize);
+                evaluate_at_fromevals_inplace(field, logsize, &challs[..1], &mut wsmut);
+                wsmut.truncate(1 << (logsize - 1));
+            }
+        });
+    }
+
     fn compute_term(ring: &SCF<Self,D,N>, at: [&El<SCF<Self,D,N>>; N],
         scalar: &El<SCF<Self,D,N>>) -> El<SCF<Self,D,N>>;
 
-    fn check_eval(&self, rX: Vec<El<SCF<Self,D,N>>>) -> bool;
+    // the final claim the verifier expects, from the final evaluations ws of the workspaces and
+    // the scalars after all rounds, i.e. the value of the weight at the challenges (one without a
+    // weight)
+    fn final_claim(field: &SCF<Self,D,N>, ws: &[El<SCF<Self,D,N>>], scalars: &[El<SCF<Self,D,N>>])
+        -> El<SCF<Self,D,N>>
+    {
+        Self::compute_term(field, core::array::from_fn(|k| &ws[k]), &scalars[0])
+    }
 
     #[instrument(skip_all)]
     fn compute_round(&self, challs: &[El<SCF<Self,D,N>>],
@@ -167,21 +212,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
         let TE = Self::TE();
 
         if i > 0 && TE {
-            let mut ws = self.get_workspace();
-            debug_assert!(i == 1 || ws.iter().all(|v| v.borrow().len() == 1 << (vc - i + 1)));
-
-            ws.iter_mut().enumerate().for_each(|(j, wszM)| {
-                let mut wszMmut = wszM.borrow_mut();
-                if i == 1 {
-                    let refs = self.get_reference(); // only call this for i == 1
-                    *wszMmut = evaluate_at_fromevals(field, vc, &challs[..1], &refs[j]);
-                } else {
-                    evaluate_at_fromevals_inplace(field, vc - i + 1, &challs[..1], &mut wszMmut);
-                    wszMmut.truncate(1 << vc - i);
-                }
-            });
-        }
-        if i > 0 && TE {
+            self.fold_workspaces(challs, vc - i + 1);
             debug_assert!(self.get_workspace().iter().all(|v| v.borrow().len() == 1 << vc - i));
         }
         if i == 0 {
@@ -200,7 +231,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
         };
         
         let evalchalls = |wsind: usize, ind: usize| -> El<SCF<Self,D,N>> {
-            let eq = MultilinearBasisEvals::new(field, challs);
+            let eq = MultilinearBasisIter::new(field, challs);
             (0..(1 << i)).map(|j| &wsref[wsind][ind + j*(1 << (vc - i))]).zip(eq).fold(field.zero(),
                 |acc, (wsel, eqel)| field.add(acc, field.mul_ref(wsel, &eqel)))
         };
@@ -208,20 +239,30 @@ pub trait Sumcheck<const D: usize, const N: usize>
         let mut tmpo: [_; N] = core::array::from_fn(|_| field.zero());
 
         let half = 1 << (vc - i - 1);
-        self.get_base().get_scalars(challs).enumerate().for_each(|(j, (sczi, scoi))| {
+        // the scalars are the values of the weight, as pairs over the current variable, and are
+        // only computed if there is a weight (and one otherwise)
+        let one = field.one();
+        let weight = self.get_base().get_weight();
+        let mut pairs = weight.as_ref().map(|w| w.scalar_pairs(challs));
+        (0..half).for_each(|j| {
+            let sci = pairs.as_mut().map(|it| {
+                let (sczi, scoi) = it.next().unwrap();
+                PolyEvals::<_, 0>::new([sczi, scoi], [], [])
+            });
+            let (sczi, scoi) = sci.as_ref().map_or((&one, &one), |sc| (sc.at_zero(), sc.at_one()));
+
             if !TE {
                 (0..N).for_each(|k| tmpz[k] = evalchalls(k, j)) ;
             }
             field.add_assign(&mut hzero, Self::compute_term(field,
-                core::array::from_fn(|k| if TE { &wsref[k][j] } else { &tmpz[k] }), &sczi));
+                core::array::from_fn(|k| if TE { &wsref[k][j] } else { &tmpz[k] }), sczi));
 
             if !TE { (0..N).for_each(|k| tmpo[k] = evalchalls(k, j+half)); }
             if sum.is_none() {
                 field.add_assign(&mut hone, Self::compute_term(field,
-                    core::array::from_fn(|k| if TE { &wsref[k][j+half] } else { &tmpo[k] }), &scoi));
+                    core::array::from_fn(|k| if TE { &wsref[k][j+half] } else { &tmpo[k] }), scoi));
             }
 
-            let sci = PolyEvals::new([sczi, scoi], [], []);
             // NOTE: initializing the PolyEvals objects here is slower since blocks inlining?
             other_evals.iter_mut().zip(other_points.iter()).for_each(|(eval, point)| {
                 let wspi: [_; N] = core::array::from_fn(|k| PolyEvals::new(
@@ -230,8 +271,9 @@ pub trait Sumcheck<const D: usize, const N: usize>
                     [], []).degone_at(field, *point)
                 );
                 debug_assert!(wspi.len() == N);
+                let scp = sci.as_ref().map(|sc| sc.degone_at(field, *point));
                 field.add_assign(eval, Self::compute_term(field,
-                    core::array::from_fn(|k| &wspi[k]), &sci.at(field, *point)
+                    core::array::from_fn(|k| &wspi[k]), scp.as_ref().unwrap_or(&one)
                 ))
             });
         });
@@ -240,44 +282,190 @@ pub trait Sumcheck<const D: usize, const N: usize>
         PolyEvals::new([hzero, hone], other_points, other_evals)
     }
 
-    fn execute(&self, sum: El<SCF<Self,D,N>>) -> Option<Vec<El<SCF<Self,D,N>>>>
+    // the prover: runs all rounds, drawing the challenges from the base, and returns these with
+    // its transcript; consumes the workspaces
+    #[instrument(skip_all)]
+    fn prove(&self, sum: Option<El<SCF<Self,D,N>>>)
+        -> (Vec<El<SCF<Self,D,N>>>, SumcheckProof<SCF<Self,D,N>, {D - 1}>)
     {
         let field = self.get_base().field();
-        let mut challvec = Vec::new();
 
+        let rounds = self.get_base().varcount();
+        let mut challvec = Vec::with_capacity(rounds);
+        let mut msgs = Vec::with_capacity(rounds);
         let mut tmpsum = sum;
-        ((0..self.get_base().varcount()).all(|_| {
-            // println!("================== Round {i}");
-            // let hdi = self.compute_round(&challvec, None);
-            let hdi = self.compute_round(&challvec, Some(field.clone_el(&tmpsum)));
-            // {
-            //     let ws = self.get_workspace();
-            //     ws.iter().enumerate().for_each(|(i, v)| {
-            //         println!("Printing ws {i}");
-            //         v.borrow().iter().for_each(|el| field.println(&el));
-            //         println!("");
-            //     });
-            // }
-            // println!("round {i}: hdi:");
-            // hdi.print(field);
-            // println!("round {i}: at0: {}, at1: {}", field.format(&hdi.at(field, 0)), field.format(&hdi.at(field, 1)));
-            let res = field.eq_el(&tmpsum, &field.add(hdi.at(field, 0), hdi.at(field, 1)));
+        for i in 0..rounds {
+            let hdi = self.compute_round(&challvec, tmpsum.take());
             let chall = self.get_base().get_challenge();
-            tmpsum = hdi.interp(field, &chall);
+            // the claim of the next round, with which it saves one evaluation
+            if i + 1 < rounds { tmpsum = Some(hdi.interp(field, &chall)) };
+
+            msgs.push(hdi);
             challvec.insert(0, chall);
-            res
-        }) && {
-            let (mut sc, _): (Vec<_>, Vec<_>) = self.get_base().get_scalars(&challvec).unzip();
-            let ws = self.get_workspace();
-            ws.into_iter().for_each(|wsi| {
-                let mut wsimut = wsi.borrow_mut();
-                evaluate_at_fromevals_inplace(field, 1, &challvec[..1], &mut wsimut);
-                wsimut.truncate(1);
-            });
-            let wsref: [Ref<'_, _>; N] = core::array::from_fn(|i| ws[i].borrow());
-            field.eq_el(&tmpsum, &Self::compute_term(field,
-                core::array::from_fn(|i| &wsref[i][0]), &sc.pop().unwrap()))
-        }).then(|| challvec)
+        }
+
+        // the final evaluations
+        let claimed = if Self::TE() {
+            self.fold_workspaces(&challvec, 1);
+            self.get_workspace().into_iter().map(|wsi| wsi.take().swap_remove(0)).collect()
+        } else {
+            self.get_reference().into_iter().map(|refi|
+                evaluate_at_fromevals(field, rounds, &challvec, refi).pop().unwrap()).collect()
+        };
+
+        (challvec, SumcheckProof { msgs, claimed })
+    }
+
+    // the verifier: checks the transcript of the prover against the claimed sum, drawing the same
+    // challenges from base as the prover, and returns these with the final evaluations of the
+    // workspaces, or None if it rejects. It is an associated function so that the verifier only
+    // needs base, not the prover's workspaces
+    #[instrument(skip_all)]
+    fn verify(base: &Self::SCB, sum: El<SCF<Self,D,N>>,
+        proof: &SumcheckProof<SCF<Self,D,N>, {D - 1}>)
+        -> Option<(Vec<El<SCF<Self,D,N>>>, Vec<El<SCF<Self,D,N>>>)>
+    {
+        let field = base.field();
+
+        let rounds = base.varcount();
+        if proof.msgs.len() != rounds || proof.claimed.len() != N { return None };
+        let mut challvec = Vec::with_capacity(rounds);
+        // the claim of the current round, of which the first one is the claimed sum
+        let mut claim = sum;
+        for msg in &proof.msgs {
+            if !field.eq_el(&field.add(msg.at(field, 0), msg.at(field, 1)), &claim) { return None };
+            let chall = base.get_challenge();
+            claim = msg.interp(field, &chall);
+            challvec.insert(0, chall);
+        }
+
+        // the value of the weight at the challenges, or one without a weight
+        let scalars = base.get_weight().map_or_else(|| vec![field.one()],
+            |w| w.evaluate_partial(&challvec));
+        let rhs = Self::final_claim(field, &proof.claimed, &scalars);
+        field.eq_el(&claim, &rhs).then(|| (challvec,
+            proof.claimed.iter().map(|el| field.clone_el(el)).collect()))
+    }
+}
+
+
+// the base of a product sumcheck sum_x g(x) w(x) of two tables, which has no weight, with the
+// generator of its challenges if the sumcheck draws them itself (as Sumcheck::prove and verify
+// do), and without one if the caller draws them (e.g. a PCS)
+pub struct ProductSumcheckBase<'a, F>
+    where F: RingStore
+{
+    field: &'a F,
+    varcount: usize,
+    challenges: Option<Box<dyn Fn() -> El<F> + 'a>>
+}
+
+impl<'a, F> ProductSumcheckBase<'a, F>
+    where F: RingStore
+{
+    // without a challenge generator
+    pub fn new(field: &'a F, varcount: usize) -> Self {
+        Self { field, varcount, challenges: None }
+    }
+
+    pub fn with_challenges(field: &'a F, varcount: usize,
+        challenges: impl Fn() -> El<F> + 'a) -> Self
+    {
+        Self { field, varcount, challenges: Some(Box::new(challenges)) }
+    }
+}
+
+impl<'a, F> SumcheckBase<2> for ProductSumcheckBase<'a, F>
+    where F: RingStore<Type: Field + FiniteRing>
+{
+    type F = F;
+
+    fn field(&self) -> &F {
+        self.field
+    }
+
+    fn varcount(&self) -> usize {
+        self.varcount
+    }
+
+    fn get_challenge(&self) -> El<F> {
+        (self.challenges.as_ref().expect("the challenges of this sumcheck are drawn by the caller"))()
+    }
+
+    fn get_other_eval_points(&self) -> [i32; 1] {
+        [-1]
+    }
+
+    fn get_weight(&self) -> Option<Box<dyn MultilinearWeight<F> + '_>> {
+        None
+    }
+}
+
+
+// time-efficient prover of the product sumcheck sum_x g(x) w(x). The table g is the input of the
+// caller (e.g. the evaluations of the committed polynomial), which outlives the sumcheck and is
+// too large to copy, so it is borrowed. The table w is built together with the sumcheck (e.g. the
+// combined weight table of a PCS, built in WeightedSumcheck::new or once per iteration of WHIR),
+// so it is owned, since nothing outside the sumcheck would keep it alive for 'a
+pub struct ProductSumcheck<'a, F>
+    where F: RingStore
+{
+    scalars: ProductSumcheckBase<'a, F>,
+    g: &'a [El<F>],
+    w: Vec<El<F>>,
+    ws: [RefCell<Vec<El<F>>>; 2]
+}
+
+impl<'a, F> ProductSumcheck<'a, F>
+    where F: RingStore<Type: Field + FiniteRing>
+{
+    pub fn new(field: &'a F, g: &'a [El<F>], w: Vec<El<F>>) -> Self {
+        assert!(g.len() == w.len() && g.len().is_power_of_two() && g.len() > 1);
+        Self {
+            scalars: ProductSumcheckBase::new(field, g.len().ilog2() as usize),
+            g,
+            w,
+            ws: Default::default()
+        }
+    }
+
+    // g(., challs) and w(., challs) after challs.len() rounds: the workspaces still lack the fold
+    // with the latest challenge, or are empty after a single round
+    pub fn fold_last(&self, challs: &[El<F>]) -> [Vec<El<F>>; 2] {
+        let field = self.scalars.field;
+        let vc = self.scalars.varcount;
+        let i = challs.len();
+        let refs = self.get_reference();
+        core::array::from_fn(|k| if i == 1 {
+            evaluate_at_fromevals(field, vc, &challs[..1], refs[k])
+        } else {
+            evaluate_at_fromevals(field, vc - i + 1, &challs[..1], &self.ws[k].borrow())
+        })
+    }
+}
+
+impl<'a, F> Sumcheck<2, 2> for ProductSumcheck<'a, F>
+    where F: RingStore<Type: Field + FiniteRing>
+{
+    type SCB = ProductSumcheckBase<'a, F>;
+
+    fn TE() -> bool { true }
+
+    fn get_base(&self) -> &Self::SCB {
+        &self.scalars
+    }
+
+    fn get_reference(&self) -> [&[El<F>]; 2] {
+        [self.g, &self.w]
+    }
+
+    fn get_workspace(&self) -> [&RefCell<Vec<El<F>>>; 2] {
+        [&self.ws[0], &self.ws[1]]
+    }
+
+    fn compute_term(ring: &F, at: [&El<F>; 2], _scalar: &El<F>) -> El<F> {
+        // the scalars are all one
+        ring.mul_ref(at[0], at[1])
     }
 }
 

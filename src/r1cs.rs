@@ -6,7 +6,7 @@ use feanor_math::ring::{RingStore, El};
 use feanor_math::rings::finite::FiniteRing;
 
 use crate::util::{bits_from_int, int_from_bits};
-use crate::multilinear::{MultilinearBasis, MultilinearBasisEvals};
+use crate::multilinear::{MultilinearBasis, MultilinearBasisIter};
 
 use crate::util::matmul::{MatrixMul, SparseMatrixMul};
 
@@ -65,7 +65,7 @@ impl<'a, R: RingStore<Type: Field>> R1CSMatrix<'a, R>
         let ring = self.mm.ring();
         let mut res = (0..(1 << (self.rowlogsize - at.len()))).map(|_|
             (0..self.mm.columns()).map(|_| ring.zero()).collect_vec()).collect_vec();
-        let eqevals = MultilinearBasisEvals::new(ring, at);
+        let eqevals = MultilinearBasisIter::new(ring, at);
         let mut rowiter = self.mm.iter_rows();
         // eqevals.zip(bits(at.len())).for_each(|(eqeval, _bi_last)|
         //     res.iter_mut().zip(bits(self.logsize - at.len())).for_each(|(rif, _bi_first)|

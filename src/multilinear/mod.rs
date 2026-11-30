@@ -2,14 +2,14 @@ use tracing::instrument;
 
 use feanor_math::seq::VectorFn;
 use feanor_math::ring::{El, RingBase, RingStore, RingExtension};
-use feanor_math::field::{Field, FieldStore};
+use feanor_math::field::Field;
 use feanor_math::homomorphism::Homomorphism;
 use feanor_math::rings::multivariate::{
     MultivariatePolyRing,
     MultivariatePolyRingStore,
 };
 
-use crate::util::{batch_invert, bits_from_int, gen_vector, Coeff};
+use crate::util::{bits_from_int, Coeff};
 
 pub mod sumcheck;
 
@@ -41,6 +41,12 @@ pub fn get_hypercube_coeffs<Poly>(polyring: &Poly, poly: &El<Poly>,
 }
 
 
+// the multilinear polynomial eq(z, X) = prod_i (z_i X_i + (1 - z_i)(1 - X_i)), described by the
+// point z. For z in {0,1}^n it is the Lagrange basis polynomial of z on the hypercube. Unlike
+// MultilinearBasisEvals, which stores the 2^n values of an arbitrary multilinear polynomial, it is
+// described by n elements: it evaluates at any point in O(n), its table can be streamed without
+// storing it (MultilinearBasisIter), and it factorises variable by variable (as the
+// double-efficient sumcheck needs)
 pub struct MultilinearBasis<'a, R>
     where R: RingStore
 {
@@ -78,17 +84,15 @@ impl<'a, R: RingStore> MultilinearBasis<'a, R> {
         res
     }
 
-    // TODO: this could be faster
+    // eq(z, at), with every factor z_i at_i + (1 - z_i)(1 - at_i) computed as
+    // z_i (2 at_i - 1) + 1 - at_i, i.e. with one multiplication instead of two
     pub fn evaluate(&self, at: &[El<R>]) -> El<R> {
         debug_assert!(self.z.len() == at.len());
-        self.z.iter().zip(at).fold(self.ring.one(), |acc, (zi, ri)|
-            self.ring.mul(acc, self.ring.add(
-                self.ring.mul_ref(zi, ri),
-                self.ring.mul(
-                    self.ring.sub_ref_snd(self.ring.one(), zi),
-                    self.ring.sub_ref_snd(self.ring.one(), ri)
-            )))
-        )
+        let ring = self.ring;
+        self.z.iter().zip(at).fold(ring.one(), |acc, (zi, ri)| {
+            let twormo = ring.sub(ring.add_ref(ri, ri), ring.one());
+            ring.mul(acc, ring.add(ring.mul_ref_fst(zi, twormo), ring.sub_ref_snd(ring.one(), ri)))
+        })
     }
 
     pub fn evaluate_athc(&self, at: Vec<usize>) -> El<R> {
@@ -100,179 +104,302 @@ impl<'a, R: RingStore> MultilinearBasis<'a, R> {
             } else { self.ring.clone_el(zi) })
         )
     }
+}
 
-    #[allow(dead_code)]
-    pub fn evals_slow(&self) -> Vec<El<R>> {
-        let vc = self.z.len();
+// streams the table of a MultilinearBasis, i.e. eq(z, b) for all b in {0,1}^n (lsb first), without
+// storing it. It keeps the suffix products prod_{i >= l} eq(z_i, b_i) of the current b, of which
+// the step to b + 1 recomputes those of the bits that change, i.e. two multiplications per element
+// on average and no divisions, so z may contain zero and one
+pub struct MultilinearBasisIter<'a, R>
+    where R: RingStore
+{
+    mb: MultilinearBasis<'a, R>,
+    ind: usize,
+    // omz[i] = 1 - z_i
+    omz: Vec<El<R>>,
+    // suffix[l] = prod_{i >= l} eq(z_i, b_i) for the current b, so suffix[0] = eq(z, b)
+    suffix: Vec<El<R>>
+}
 
-        let mut res = gen_vector::<El<R>>(|| self.ring.one(), 1 << vc);
-        let mut ws = gen_vector::<El<R>>(|| self.ring.one(), 1 << (vc - 1));
+impl<'a, R> MultilinearBasisIter<'a, R>
+    where R: RingStore
+{
+    pub fn new(ring: &'a R, z: &'a [El<R>]) -> Self {
+        MultilinearBasisIter::from_basis(MultilinearBasis::new(ring, z))
+    }
 
-        for i in 0..vc {
-            let fsthalf = &mut res[..(1 << i)];
-            ws.iter_mut().zip(fsthalf.iter()).for_each(|(wsel, fel)| *wsel = self.ring.clone_el(fel));
-            fsthalf.iter_mut().zip(ws.iter()).for_each(|(el, wsel)|
-                *el = self.ring.mul_ref(wsel, &self.ring.sub_ref_snd(self.ring.one(), &self.z[i])));
-            res[(1 << i)..].iter_mut().zip(ws.iter()).for_each(|(el, wsel)|
-                *el = self.ring.mul_ref(wsel, &self.z[i]));
-        }
+    fn from_basis(mb: MultilinearBasis<'a, R>) -> Self {
+        let ring = mb.ring;
+        let omz = mb.z.iter().map(|zi| ring.sub_ref_snd(ring.one(), zi)).collect();
+        let mut res = Self { mb, ind: 0, omz, suffix: Vec::new() };
+        res.reset();
         res
     }
-}
 
-pub struct MultilinearBasisEvals<'a, F>
-    where F: FieldStore<Type: Field>
-{
-    mb: MultilinearBasis<'a, F>,
-    ind: usize,
-    pub cur: El<F>,
-    // inv_z[j] = 1 / z_j
-    inv_z: Vec<El<F>>,
-    // inv_omz[j] = 1 / (1 - z_j)
-    inv_omz: Vec<El<F>>
-}
-
-impl<'a, F> MultilinearBasisEvals<'a, F>
-    where F: FieldStore<Type: Field>
-{
-    pub fn new(field: &'a F, z: &'a [El<F>]) -> Self {
-        MultilinearBasisEvals::from_basis(MultilinearBasis::new(field, z))
-    }
-
-    fn from_basis(mb: MultilinearBasis<'a, F>) -> Self {
-        // next() divides by z_i and by 1 - z_i
-        assert!(!mb.z.iter().any(|el| mb.ring.is_zero(el) || mb.ring.is_one(el)),
-            "MultilinearBasisEvals: z must not contain zero or one elements");
-        let field = mb.ring;
-        // invert [z_0, .., z_{n-1}, 1 - z_0, .., 1 - z_{n-1}] with a single inversion
-        let to_invert: Vec<_> = mb.z.iter().map(|zj| field.clone_el(zj))
-            .chain(mb.z.iter().map(|zj| field.sub_ref_snd(field.one(), zj)))
-            .collect();
-        let mut inv_z = batch_invert(field, &to_invert).unwrap();
-        let inv_omz = inv_z.split_off(mb.z.len());
-        let cur = MultilinearBasisEvals::zero_eval(&mb);
-        Self { mb, ind: 0, cur, inv_z, inv_omz }
-    }
-
+    // restarts at b = 0, whose suffix products are those of 1 - z_i
     pub fn reset(&mut self) {
+        let ring = self.mb.ring;
+        let n = self.mb.z.len();
         self.ind = 0;
-        self.cur = MultilinearBasisEvals::zero_eval(&self.mb);
-    }
-
-    fn zero_eval(mb: &MultilinearBasis<'a, F>) -> El<F> {
-        mb.z.iter().fold(mb.ring.one(), |acc, r|
-            mb.ring.mul(acc, mb.ring.sub_ref_snd(mb.ring.one(), r)))
+        self.suffix = (0..=n).map(|_| ring.one()).collect();
+        for l in (0..n).rev() {
+            self.suffix[l] = ring.mul_ref(&self.suffix[l + 1], &self.omz[l]);
+        }
     }
 }
 
-impl<'a, F> Clone for MultilinearBasisEvals<'a, F>
-    where F: FieldStore<Type: Field>
+impl<'a, R> Clone for MultilinearBasisIter<'a, R>
+    where R: RingStore
 {
     fn clone(&self) -> Self {
+        let ring = self.mb.ring;
         Self {
-            mb: MultilinearBasis {
-                ring: self.mb.ring,
-                z: self.mb.z
-            },
+            mb: MultilinearBasis::new(ring, self.mb.z),
             ind: self.ind,
-            cur: self.mb.ring.clone_el(&self.cur),
-            inv_z: self.inv_z.iter().map(|el| self.mb.ring.clone_el(el)).collect(),
-            inv_omz: self.inv_omz.iter().map(|el| self.mb.ring.clone_el(el)).collect()
+            omz: self.omz.iter().map(|el| ring.clone_el(el)).collect(),
+            suffix: self.suffix.iter().map(|el| ring.clone_el(el)).collect()
         }
     }
 }
 
 // iterates over hypercube evals in lsb to msb order
-impl<'a, F> Iterator for MultilinearBasisEvals<'a, F>
-    where F: FieldStore<Type: Field>
+impl<'a, R> Iterator for MultilinearBasisIter<'a, R>
+    where R: RingStore
 {
-    type Item = El<F>;
+    type Item = El<R>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let field = self.mb.ring;
-        if self.ind < ((1 << self.mb.z.len()) - 1) {
-            let res = field.clone_el(&self.cur);
-
-            self.ind += 1;
-            let j = self.ind.trailing_zeros() as usize;
-            // scalar = z_j / (1 - z_j) * prod_{i < j} (1 - z_i) / z_i
-            let mut scalar = field.mul_ref(&self.mb.z[j], &self.inv_omz[j]);
-            (0..j).for_each(|i|
-                field.mul_assign(&mut scalar, field.mul_ref_snd(
-                    field.sub_ref_snd(field.one(), &self.mb.z[i]), &self.inv_z[i])));
-            self.cur = field.mul_ref_fst(&self.cur, scalar);
-            Some(res)
-        } else if self.ind == ((1 << self.mb.z.len()) - 1) {
-            self.ind += 1;
-            Some(field.clone_el(&self.cur))
-        } else {
-            None
+        let ring = self.mb.ring;
+        let size = 1 << self.mb.z.len();
+        if self.ind == size {
+            return None;
         }
+        let res = ring.clone_el(&self.suffix[0]);
+        self.ind += 1;
+        if self.ind < size {
+            // b + 1 sets bit j and clears the bits below it, so only their factors change
+            let j = self.ind.trailing_zeros() as usize;
+            self.suffix[j] = ring.mul_ref(&self.suffix[j + 1], &self.mb.z[j]);
+            for l in (0..j).rev() {
+                self.suffix[l] = ring.mul_ref(&self.suffix[l + 1], &self.omz[l]);
+            }
+        }
+        Some(res)
     }
 }
 
-// TODO: remove redundancy in following functions
-pub fn evaluate_at_fromevals<F>(field: &F, logsize: usize, at: &[El<F>], evals: &[El<F>])
-    -> Vec<El<F>>
-    where F: FieldStore<Type: Field>
+
+// a multilinear weight polynomial w, as in the linear constraint sum_b p(b) w(b) = sigma on a
+// multilinear polynomial p. For w = eq_z this is the evaluation p(z) = sigma, and for a random
+// combination of the rows of the R1CS matrices it is the lincheck of Spartan
+// (see also SumcheckBase::get_weight)
+pub trait MultilinearWeight<R: RingStore> {
+
+    fn ring(&self) -> &R;
+
+    fn varcount(&self) -> usize;
+
+    // scalar * w(b) for all b in {0,1}^varcount, lsb first
+    fn evals(&self, scalar: &El<R>) -> Vec<El<R>>;
+
+    // w(b, r) for all b in {0,1}^(varcount - r.len()), lsb first, where r holds the values of the
+    // last r.len() variables (the lowest first, as for evaluate_at_fromevals)
+    fn evaluate_partial(&self, r: &[El<R>]) -> Vec<El<R>>;
+
+    // the pairs (w(b, 0, r), w(b, 1, r)) for all b in {0,1}^(varcount - r.len() - 1), lsb first,
+    // and the single pair (w(r), 0) if r holds all variables; these are the scalars of a sumcheck
+    // with weight w after the challenges r. By default from the table of evaluate_partial, while
+    // a weight that factorises variable by variable can stream them
+    fn scalar_pairs<'b>(&'b self, r: &[El<R>]) -> Box<dyn Iterator<Item = (El<R>, El<R>)> + 'b>
+        where R: 'b
+    {
+        scalar_pairs_from_table(self, r)
+    }
+
+    // Some(z) if w = eq_z. The double-efficient BaseFold sumcheck needs w to factorise variable by
+    // variable, which for now is only exploited for eq_z
+    fn as_eq(&self) -> Option<&[El<R>]> { None }
+}
+
+// the default of MultilinearWeight::scalar_pairs: the two halves of the table of w(., r)
+fn scalar_pairs_from_table<'w, R: RingStore + 'w, W: MultilinearWeight<R> + ?Sized>(w: &'w W,
+    r: &[El<R>]) -> Box<dyn Iterator<Item = (El<R>, El<R>)> + 'w>
 {
-    assert!(logsize > 0);
-    assert!(1 << logsize == evals.len());
-    // if evals.len() > 1 << at.len() then we evaluate the last at.len() variables
-    assert!(at.len() <= logsize);
-    assert!(at.len() > 0);
+    let ring = w.ring();
+    let half = 1 << (w.varcount() - r.len()).saturating_sub(1);
+    let mut zero = w.evaluate_partial(r);
+    let mut one = zero.split_off(half.min(zero.len()));
+    one.resize_with(half, || ring.zero());
+    Box::new(zero.into_iter().zip(one))
+}
 
-    let reslen = 1 << (logsize - at.len());
-    let mut res = Vec::with_capacity(reslen);
-    let mut eq = MultilinearBasisEvals::new(field, at);
-    let first = eq.next().unwrap();
+impl<'a, R: RingStore<Type: Field>> MultilinearWeight<R> for MultilinearBasis<'a, R> {
 
-    let (firstchunk, rest) = evals.split_at(reslen);
-    firstchunk.iter().for_each(|evalj| res.push(field.mul_ref(&evalj, &first)));
-    rest.chunks_exact(reslen).zip(eq).for_each(|(evalchunk, eqi)|
-        res.iter_mut().zip(evalchunk).for_each(|(rsj, chunkj)|
-            field.add_assign(rsj, field.mul_ref(chunkj, &eqi))));
+    fn ring(&self) -> &R {
+        self.ring
+    }
+
+    fn varcount(&self) -> usize {
+        self.z.len()
+    }
+
+    // doubles the table once per variable (MultilinearBasisIter streams it instead)
+    fn evals(&self, scalar: &El<R>) -> Vec<El<R>> {
+        let ring = self.ring;
+        let mut res = Vec::with_capacity(1 << self.z.len());
+        res.push(ring.clone_el(scalar));
+        for zi in self.z {
+            let one = res.iter().map(|el| ring.mul_ref(el, zi)).collect::<Vec<_>>();
+            res.iter_mut().zip(one.iter()).for_each(|(el, oel)| ring.sub_assign_ref(el, oel));
+            res.extend(one);
+        }
+        res
+    }
+
+    fn evaluate_partial(&self, r: &[El<R>]) -> Vec<El<R>> {
+        let k = self.z.len() - r.len();
+        MultilinearBasis::new(self.ring, &self.z[..k])
+            .evals(&MultilinearBasis::new(self.ring, &self.z[k..]).evaluate(r))
+    }
+
+    // streams the pairs without a table: with c = eq(z[k..], r) for the k remaining variables,
+    // w(b, x, r) = c eq(z_{k-1}, x) eq(z[..k-1], b), so the pair of b is eq(z[..k-1], b) times
+    // (c (1 - z_{k-1}), c z_{k-1})
+    fn scalar_pairs<'b>(&'b self, r: &[El<R>]) -> Box<dyn Iterator<Item = (El<R>, El<R>)> + 'b>
+        where R: 'b
+    {
+        let ring = self.ring;
+        let k = self.z.len() - r.len();
+        let c = MultilinearBasis::new(ring, &self.z[k..]).evaluate(r);
+        if k == 0 {
+            return Box::new(std::iter::once((c, ring.zero())));
+        }
+        let zcur = &self.z[k - 1];
+        let cz = ring.mul_ref_fst(&c, ring.sub_ref_snd(ring.one(), zcur));
+        let co = ring.mul_ref_snd(c, zcur);
+        Box::new(MultilinearBasisIter::new(ring, &self.z[..(k - 1)]).map(move |eqb|
+            (ring.mul_ref(&cz, &eqb), ring.mul_ref_fst(&co, eqb))))
+    }
+
+    fn as_eq(&self) -> Option<&[El<R>]> {
+        Some(self.z)
+    }
+}
+
+// an arbitrary multilinear polynomial w, given by its evaluations on the hypercube (lsb first),
+// i.e. by its coordinates in the basis of the MultilinearBasis polynomials eq(b, X) for b in
+// {0,1}^n: w(X) = sum_b w(b) eq(b, X). Unlike MultilinearBasis, which describes a single basis
+// polynomial by its point, it stores all 2^n values and has no structure to exploit: it evaluates
+// at a point in O(2^n) and does not factorise, e.g. as the weight of the lincheck of Spartan
+pub struct MultilinearBasisEvals<'a, R>
+    where R: RingStore
+{
+    ring: &'a R,
+    evals: &'a [El<R>]
+}
+
+impl<'a, R: RingStore> MultilinearBasisEvals<'a, R> {
+
+    pub fn new(ring: &'a R, evals: &'a [El<R>]) -> Self {
+        assert!(evals.len().is_power_of_two());
+        Self { ring, evals }
+    }
+}
+
+impl<'a, R: RingStore> MultilinearWeight<R> for MultilinearBasisEvals<'a, R> {
+
+    fn ring(&self) -> &R {
+        self.ring
+    }
+
+    fn varcount(&self) -> usize {
+        self.evals.len().ilog2() as usize
+    }
+
+    fn evals(&self, scalar: &El<R>) -> Vec<El<R>> {
+        self.evals.iter().map(|el| self.ring.mul_ref(el, scalar)).collect()
+    }
+
+    fn evaluate_partial(&self, r: &[El<R>]) -> Vec<El<R>> {
+        evaluate_at_fromevals(self.ring, self.varcount(), r, self.evals)
+    }
+}
+
+// sum_j c_j w_j(b, r) for all b in {0,1}^(varcount - r.len()), for the weights w_j with the
+// coefficients c_j, as the final claims of the verifiers of BaseFoldPCS and WhirPCS need
+pub fn combine_weights_partial<R: RingStore>(ring: &R,
+    weights: &[(&dyn MultilinearWeight<R>, El<R>)], r: &[El<R>]) -> Vec<El<R>>
+{
+    let (first, rest) = weights.split_first().expect("no weights to combine");
+    let mut res = first.0.evaluate_partial(r).into_iter().map(|el|
+        ring.mul_ref_snd(el, &first.1)).collect::<Vec<_>>();
+    rest.iter().for_each(|(w, c)| res.iter_mut().zip(w.evaluate_partial(r)).for_each(|(resi, wi)|
+        ring.add_assign(resi, ring.mul_ref_snd(wi, c))));
     res
 }
 
-#[instrument(skip_all)]
-pub fn evaluate_at_fromevals_inplace<F>(field: &F, logsize: usize, at: &[El<F>], evals: &mut [El<F>])
-    where F: FieldStore<Type: Field>
-{
-    assert!(logsize > 0);
-    assert!(1 << logsize == evals.len());
-    // if evals.len() > 1 << at.len() then we evaluate the last at.len() variables
-    assert!(at.len() <= logsize);
-    assert!(at.len() > 0);
 
-    let reslen = 1 << (logsize - at.len());
-    let mut eq = MultilinearBasisEvals::new(field, at);
-    let first = eq.next().unwrap();
-    let (ws, rest) = evals.split_at_mut(reslen);
-    ws.iter_mut().for_each(|evali| *evali = field.mul_ref(evali, &first));
-    rest.chunks_exact(reslen).zip(eq).for_each(|(evalchunk, eqi)|
-        ws.iter_mut().zip(evalchunk).for_each(|(wsi, chunki)|
-            *wsi = field.add_ref_fst(wsi, field.mul_ref(chunki, &eqi))));
+// evaluates the last at.len() variables of the multilinear polynomial with the hypercube
+// evaluations evals (at[0] being the value of the lowest of them). It folds the most significant
+// variable first as (1 - a) l + a r, which is faster both than l + a (r - l) and than inner
+// products with the table of eq, and at may be empty or contain zero and one
+pub fn evaluate_at_fromevals<R: RingStore>(ring: &R, logsize: usize, at: &[El<R>], evals: &[El<R>])
+    -> Vec<El<R>>
+{
+    assert!(1 << logsize == evals.len() && at.len() <= logsize);
+    let Some((atop, arest)) = at.split_last() else {
+        return evals.iter().map(|el| ring.clone_el(el)).collect()
+    };
+    // the first fold writes into a new vector of half the size, the others are in place
+    let oma = ring.sub_ref_snd(ring.one(), atop);
+    let (l, r) = evals.split_at(evals.len() / 2);
+    let mut res = l.iter().zip(r).map(|(li, ri)|
+        ring.add(ring.mul_ref(li, &oma), ring.mul_ref(ri, atop))).collect::<Vec<_>>();
+    evaluate_at_fromevals_inplace(ring, logsize - 1, arest, &mut res);
+    res.truncate(1 << (logsize - at.len()));
+    res
+}
+
+// evaluate_at_fromevals in place, which leaves the result in the first 2^(logsize - at.len())
+// entries of evals
+#[instrument(skip_all)]
+pub fn evaluate_at_fromevals_inplace<R: RingStore>(ring: &R, logsize: usize, at: &[El<R>],
+    evals: &mut [El<R>])
+{
+    assert!(1 << logsize == evals.len() && at.len() <= logsize);
+    let mut len = evals.len();
+    for a in at.iter().rev() {
+        let oma = ring.sub_ref_snd(ring.one(), a);
+        let (l, r) = evals[..len].split_at_mut(len / 2);
+        l.iter_mut().zip(r.iter()).for_each(|(li, ri)|
+            *li = ring.add(ring.mul_ref(li, &oma), ring.mul_ref(ri, a)));
+        len /= 2;
+    }
 }
 
 
-// TODO: remove, not used anymore
+// evaluates the last at.len() variables of the multilinear polynomial with the coefficients coeff
+// (at[0] being the value of the lowest of them), and returns the coefficients of the remaining
+// polynomial. As evaluate_at_fromevals, it folds the most significant variable first, here as
+// lo + a hi, and at may be empty
 pub fn evaluate_at_fromcoeff<R>(ring: &R, logsize: usize, at: &[El<R>], coeff: &[El<R>]) -> Vec<El<R>>
     where R: RingStore
 {
-    assert!(logsize > 0);
-    assert!(1 << logsize == coeff.len());
-    // if size != 1 << at.len() then we evaluate the last at.len() variables
-    assert!(at.len() <= logsize);
-    assert!(at.len() > 0);
-    
-    let reslen = 1 << (logsize - at.len());
-    let mut res = gen_vector::<El<R>>(|| ring.zero(), reslen);
-    coeff.iter().enumerate().for_each(|(i, c)| {
-        let tmp = bits_from_int(i, logsize).enumerate().rev().take(at.len()).filter(|(_, b)| *b == 1).fold(
-            ring.one(), |acc, (j, _)| ring.mul_ref_snd(acc, &at[j - (logsize - at.len())]));
-        ring.add_assign(&mut res[i % reslen], ring.mul_ref_fst(c, tmp))
-    });
+    assert!(1 << logsize == coeff.len() && at.len() <= logsize);
+    let Some((atop, arest)) = at.split_last() else {
+        return coeff.iter().map(|el| ring.clone_el(el)).collect()
+    };
+    // the first fold writes into a new vector of half the size, the others are in place
+    let (lo, hi) = coeff.split_at(coeff.len() / 2);
+    let mut res = lo.iter().zip(hi).map(|(l, h)| ring.add_ref_fst(l, ring.mul_ref(h, atop)))
+        .collect::<Vec<_>>();
+    let mut len = res.len();
+    for a in arest.iter().rev() {
+        let (lo, hi) = res[..len].split_at_mut(len / 2);
+        lo.iter_mut().zip(hi.iter()).for_each(|(l, h)| ring.add_assign(l, ring.mul_ref(h, a)));
+        len /= 2;
+    }
+    res.truncate(len);
     res
 }
 
@@ -489,15 +616,114 @@ mod tests {
 
         let mb = MultilinearBasis::new(&field, &z);
         let eq = mb.polynomial(&polyring);
-        let evals_slow = mb.evals_slow();
-        let mbe = MultilinearBasisEvals::from_basis(mb);
+        let evals_table = mb.evals(&field.one());
+        let mbe = MultilinearBasisIter::from_basis(mb);
 
-        assert!((0..(1 << N)).zip(evals_slow.iter().zip(mbe)).all(|(i, (e, ef))| {
+        assert!((0..(1 << N)).zip(evals_table.iter().zip(mbe)).all(|(i, (e, ef))| {
             let eval = polyring.evaluate(&eq,
                 (0..N).map_fn(|n| field.int_hom().map(((i >> n) & 1) as i32)),
                 field.identity());
             field.eq_el(&e, &eval) && field.eq_el(&ef, &eval)
         }));
     }
-}
 
+    #[test]
+    fn test_multilinear_basis_table() {
+
+        let field = Zn::new(65537).as_field().ok().unwrap();
+        let mut rng = rand::rng();
+
+        let z = gen_random(&field, &mut rng, 4);
+        let table = MultilinearBasis::new(&field, &z).evals(&field.one());
+        assert!((0..16).all(|b| field.eq_el(&table[b], &MultilinearBasis::new(&field, &z)
+            .evaluate_athc(bits_from_int(b, 4).collect()))));
+        assert!(MultilinearBasis::new(&field, &[]).evals(&field.one()).len() == 1);
+    }
+
+    #[test]
+    fn test_evaluate_at_fromevals() {
+
+        let field = Zn::new(65537).as_field().ok().unwrap();
+        let mut rng = rand::rng();
+
+        let N = 5;
+        let coeffs = gen_random(&field, &mut rng, 1 << N);
+        let mut evals = coeffs.iter().map(|el| field.clone_el(el)).collect::<Vec<_>>();
+        coeffs_to_evals_inplace(&field, N, &mut evals);
+
+        // also at points with zero and one entries
+        let mut at = gen_random(&field, &mut rng, N);
+        for _ in 0..2 {
+            for k in 1..=N {
+                let folded = evaluate_at_fromevals(&field, N, &at[(N - k)..], &evals);
+                let mut inplace = evals.iter().map(|el| field.clone_el(el)).collect::<Vec<_>>();
+                evaluate_at_fromevals_inplace(&field, N, &at[(N - k)..], &mut inplace);
+                let mut expected = evaluate_at_fromcoeff(&field, N, &at[(N - k)..], &coeffs);
+                coeffs_to_evals_inplace(&field, N - k, &mut expected);
+                assert!(folded.len() == 1 << (N - k));
+                assert!(folded.iter().zip(inplace.iter()).zip(expected.iter()).all(|((l, i), r)|
+                    field.eq_el(l, r) && field.eq_el(i, r)));
+            }
+            at[1] = field.zero();
+            at[3] = field.one();
+        }
+        assert!(evaluate_at_fromevals(&field, N, &[], &evals).iter().zip(evals.iter()).all(|(l, r)|
+            field.eq_el(l, r)));
+    }
+
+    #[test]
+    fn test_eq_scalar_pairs() {
+
+        let field = Zn::new(65537).as_field().ok().unwrap();
+        let mut rng = rand::rng();
+
+        let N = 6;
+        let r = gen_random(&field, &mut rng, N);
+        let mut z = gen_random(&field, &mut rng, N);
+        for _ in 0..2 {
+            let eq = MultilinearBasis::new(&field, &z);
+            for k in 0..=N {
+                let challs = &r[k..];
+                let pairs = eq.scalar_pairs(challs).collect::<Vec<_>>();
+                let expected = scalar_pairs_from_table(&eq, challs).collect::<Vec<_>>();
+                assert!(pairs.len() == 1 << k.saturating_sub(1) && pairs.len() == expected.len());
+                assert!(pairs.iter().zip(expected.iter()).all(|((pz, po), (ez, eo))|
+                    field.eq_el(pz, ez) && field.eq_el(po, eo)));
+            }
+            z[0] = field.zero();
+            z[2] = field.one();
+        }
+    }
+
+    #[test]
+    fn test_multilinear_weights() {
+
+        let field = Zn::new(65537).as_field().ok().unwrap();
+        let mut rng = rand::rng();
+
+        let N = 5;
+        let z = gen_random(&field, &mut rng, N);
+        let r = gen_random(&field, &mut rng, N);
+        let scalar = gen_random(&field, &mut rng, 1).pop().unwrap();
+        let eq = MultilinearBasis::new(&field, &z);
+        let table = eq.evals(&field.one());
+        let dense = MultilinearBasisEvals::new(&field, &table);
+
+        assert!(eq.evals(&scalar).iter().zip(dense.evals(&scalar).iter()).all(|(l, r)|
+            field.eq_el(l, r)));
+        for k in 0..=N {
+            let peq = eq.evaluate_partial(&r[k..]);
+            let pdense = dense.evaluate_partial(&r[k..]);
+            assert!(peq.len() == 1 << k);
+            assert!(peq.iter().zip(pdense.iter()).all(|(l, r)| field.eq_el(l, r)));
+        }
+
+        // 2 eq_z + scalar dense
+        let weights: [(&dyn MultilinearWeight<_>, _); 2] = [(&eq, field.int_hom().map(2)),
+            (&dense, field.clone_el(&scalar))];
+        let combined = combine_weights_partial(&field, &weights, &r[2..]);
+        let factor = field.add_ref_snd(field.int_hom().map(2), &scalar);
+        assert!(combined.iter().zip(eq.evaluate_partial(&r[2..])).all(|(l, r)|
+            field.eq_el(l, &field.mul_ref(&r, &factor))));
+    }
+}

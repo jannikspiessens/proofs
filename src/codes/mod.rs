@@ -37,6 +37,12 @@ pub trait LinearCode {
         self.ring().solve_right(lhs.data_mut(), rhs.data_mut(), out.data_mut()).is_solved()
     }
 
+    // whether this is a Reed–Solomon code in the monomial basis, i.e. row i of the generator is
+    // (1, s_i, .., s_i^(k - 1)) for an evaluation point s_i
+    fn is_RS(&self) -> bool {
+        false
+    }
+
 }
 
 pub struct RScode<'a, R: RingStore<Type: LinSolveRing>> {
@@ -52,7 +58,8 @@ impl<'a, R: RingStore<Type: LinSolveRing>> RScode<'a, R> {
             (1..=output_len).map(|i| ring.get_ring().from_int(i as i32)).collect())
     }
 
-    fn from_domain(ring: &'a R, input_len: usize, domain: Vec<El<R>>) -> Self {
+    // the code evaluating polynomials of degree < input_len at the points of domain
+    pub fn from_domain(ring: &'a R, input_len: usize, domain: Vec<El<R>>) -> Self {
         let output_len = domain.len();
         let mut data: Vec<El<R>> = Vec::with_capacity(input_len*output_len);
         (0..output_len).for_each(|i| (0..input_len).for_each(|j|
@@ -89,6 +96,11 @@ impl<'a, Rg: RingStore<Type: LinSolveRing>> LinearCode for RScode<'a, Rg> {
 
     fn generator(&self) -> &DenseMatrixMul<'a, Rg> {
         &self.genr
+    }
+
+    // from_domain evaluates in the monomial basis
+    fn is_RS(&self) -> bool {
+        true
     }
 
 }
