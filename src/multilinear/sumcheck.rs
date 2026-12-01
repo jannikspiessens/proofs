@@ -419,10 +419,16 @@ pub struct ProductSumcheck<'a, F>
 impl<'a, F> ProductSumcheck<'a, F>
     where F: RingStore<Type: Field + FiniteRing>
 {
+    // with a base without a challenge generator, for callers that draw the challenges
     pub fn new(field: &'a F, g: &'a [El<F>], w: Vec<El<F>>) -> Self {
-        assert!(g.len() == w.len() && g.len().is_power_of_two() && g.len() > 1);
+        Self::from_base(ProductSumcheckBase::new(field, g.len().ilog2() as usize), g, w)
+    }
+
+    // with the given base, e.g. one whose challenge generator Sumcheck::prove and verify draw from
+    pub fn from_base(base: ProductSumcheckBase<'a, F>, g: &'a [El<F>], w: Vec<El<F>>) -> Self {
+        assert!(g.len() == w.len() && g.len() == 1 << base.varcount && g.len() > 1);
         Self {
-            scalars: ProductSumcheckBase::new(field, g.len().ilog2() as usize),
+            scalars: base,
             g,
             w,
             ws: Default::default()
