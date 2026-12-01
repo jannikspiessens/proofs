@@ -1,5 +1,6 @@
 use itertools::Itertools;
 use std::cell::RefCell;
+use std::slice;
 use rand::Rng;
 use tracing::instrument;
 
@@ -143,22 +144,27 @@ impl<'a, PCS> SpartanPIOP<'a, PCS>
             move || self.pcs.get_challenge())
     }
 
-    // the weight M(y) = rA A(rX, y) + rB B(rX, y) + rC C(rX, y) of the lincheck, for the challenges
-    // rA, rB, rC of the combination of the claims of the rowcheck at rX
-    pub fn get_M(&self, rA: &Coeff<PCS::Poly>, rB: &Coeff<PCS::Poly>, rC: &Coeff<PCS::Poly>,
+    // the weight M(y) = sum_s rA(s) A(s, rX, y) + rB(s) B(s, rX, y) + rC(s) C(s, rX, y) of the
+    // lincheck, where s ranges over the 2^k values of the k = vc_rows - rX.len() lowest row
+    // variables, for the challenges rA, rB, rC (one per s) of the combination of the claims of
+    // the rowcheck at (s, rX). For k = 0 (as here) these are single challenges, and k > 0 lets a
+    // rowcheck stop k rounds early (as the blind rowcheck, which leaves the log P slot variables)
+    pub fn get_M(&self, rA: &[Coeff<PCS::Poly>], rB: &[Coeff<PCS::Poly>], rC: &[Coeff<PCS::Poly>],
         rX: &[Coeff<PCS::Poly>]) -> Vec<Coeff<PCS::Poly>>
     {
-        debug_assert!(rX.len() == self.vc_rows);
-        // a single pass over the nonzeros of A, B and C, each scaled by the weight r eq(rX, x) of
-        // its row x and added to M, so that neither the combination of the matrices nor their
-        // evaluations at rX are stored
+        debug_assert!(rX.len() <= self.vc_rows);
+        debug_assert!([rA, rB, rC].iter().all(|r| r.len() == 1 << (self.vc_rows - rX.len())));
+        // a single pass over the nonzeros of A, B and C, each scaled by the weight r(s) eq(rX, x)
+        // of its row (s, x) and added to M, so that neither the combination of the matrices nor
+        // their evaluations at rX are stored
         let field = self.field();
         let mut res = (0..(1 << self.vc_cols)).map(|_| field.zero()).collect_vec();
         for (mat, r) in [(&self.r1cs.A, rA), (&self.r1cs.B, rB), (&self.r1cs.C, rC)] {
-            mat.matrix().iter_rows().zip(MultilinearBasisIter::new(field, rX)).for_each(|(row, eqx)| {
-                let w = field.mul_ref(r, &eqx);
-                row.iter().for_each(|(j, el)| field.add_assign(&mut res[*j], field.mul_ref(el, &w)));
-            });
+            // the rows (s, x) are ordered lsb first, i.e. with s varying fastest
+            let weights = MultilinearBasisIter::new(field, rX).flat_map(|eqx|
+                r.iter().map(move |rs| field.mul_ref(rs, &eqx)));
+            mat.matrix().iter_rows().zip(weights).for_each(|(row, w)|
+                row.iter().for_each(|(j, el)| field.add_assign(&mut res[*j], field.mul_ref(el, &w))));
         }
         res
     }
@@ -212,7 +218,7 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         let linchecksum = Self::compute_start(field, &rA, &rB, &rC, vA, vB, vC);
         // the product sumcheck of z, borrowed from the PIOP, and the weight M, owned by it
         let lincheck = ProductSumcheck::from_base(self.lincheck_base(), &self.z,
-            self.get_M(&rA, &rB, &rC, &rX));
+            self.get_M(slice::from_ref(&rA), slice::from_ref(&rB), slice::from_ref(&rC), &rX));
         let (rY, linproof) = lincheck.prove(Some(linchecksum));
 
         // NOTE: with a WeightedMultilinearPCS (e.g. WhirPCS), the lincheck and this opening of z
@@ -246,7 +252,7 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
 
         // the claim on M is the combination of the matrices at (rX, rY), which the verifier
         // computes from the R1CS
-        let M = self.get_M(&rA, &rB, &rC, &rX);
+        let M = self.get_M(slice::from_ref(&rA), slice::from_ref(&rB), slice::from_ref(&rC), &rX);
         let [wz, wM] = w.try_into().ok().unwrap();
         field.eq_el(&wM, &evaluate_at_fromevals(field, self.varcount_cols(), &rY, &M).pop().unwrap()) &&
             self.pcs.verify(self.com.as_ref().unwrap(), &rY, wz, self.zcoeff.as_deref().unwrap(),
