@@ -1,6 +1,5 @@
 use itertools::Itertools;
 use std::cell::RefCell;
-use std::slice;
 use rand::Rng;
 use tracing::instrument;
 
@@ -212,13 +211,13 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         self.reset_fs();
         let rowcheck = SpartanRowcheck::for_piop(self);
         let (rX, rowproof) = rowcheck.prove(Some(field.zero()));
-        let [rA, rB, rC] = Self::draw_combination(rowcheck.get_base());
+        let [rA, rB, rC] = Self::draw_combination(rowcheck.get_base(), 0);
 
         let [vA, vB, vC] = core::array::from_fn(|k| field.clone_el(&rowproof.claimed[k]));
-        let linchecksum = Self::compute_start(field, &rA, &rB, &rC, vA, vB, vC);
+        let linchecksum = Self::compute_start(field, &rA[0], &rB[0], &rC[0], vA, vB, vC);
         // the product sumcheck of z, borrowed from the PIOP, and the weight M, owned by it
         let lincheck = ProductSumcheck::from_base(self.lincheck_base(), &self.z,
-            self.get_M(slice::from_ref(&rA), slice::from_ref(&rB), slice::from_ref(&rC), &rX));
+            self.get_M(&rA, &rB, &rC, &rX));
         let (rY, linproof) = lincheck.prove(Some(linchecksum));
 
         // NOTE: with a WeightedMultilinearPCS (e.g. WhirPCS), the lincheck and this opening of z
@@ -242,17 +241,17 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         let rowbase = SpartanRowcheckBase::for_piop(self);
         let Some((rX, v)) = SpartanRowcheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
             ::verify(&rowbase, field.zero(), &proof.rowcheck) else { return false };
-        let [rA, rB, rC] = Self::draw_combination(&rowbase);
+        let [rA, rB, rC] = Self::draw_combination(&rowbase, 0);
 
         let [vA, vB, vC] = v.try_into().ok().unwrap();
-        let sum = Self::compute_start(field, &rA, &rB, &rC, vA, vB, vC);
+        let sum = Self::compute_start(field, &rA[0], &rB[0], &rC[0], vA, vB, vC);
         let linbase = self.lincheck_base();
         let Some((rY, w)) = ProductSumcheck::<'a, F>::verify(&linbase, sum, &proof.lincheck)
             else { return false };
 
         // the claim on M is the combination of the matrices at (rX, rY), which the verifier
         // computes from the R1CS
-        let M = self.get_M(slice::from_ref(&rA), slice::from_ref(&rB), slice::from_ref(&rC), &rX);
+        let M = self.get_M(&rA, &rB, &rC, &rX);
         let [wz, wM] = w.try_into().ok().unwrap();
         field.eq_el(&wM, &evaluate_at_fromevals(field, self.varcount_cols(), &rY, &M).pop().unwrap()) &&
             self.pcs.verify(self.com.as_ref().unwrap(), &rY, wz, self.zcoeff.as_deref().unwrap(),
@@ -264,11 +263,13 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         self.verify(proof)
     }
 
-    // the challenges rA, rB and rC of the combination of the claims of the rowcheck
-    fn draw_combination(base: &SpartanRowcheckBase<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>)
-        -> [El<F>; 3]
+    // the challenges rA, rB and rC of the combination of the claims of the rowcheck, 2^k each, one
+    // per s in {0,1}^k for a rowcheck that stops k rounds early and leaves the claims at (s, rX)
+    // (as in get_M); k = 0 here, and k = log P for the blind rowcheck
+    pub fn draw_combination(base: &SpartanRowcheckBase<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>,
+        k: usize) -> [Vec<El<F>>; 3]
     {
-        core::array::from_fn(|_| base.get_challenge())
+        core::array::from_fn(|_| (0..(1 << k)).map(|_| base.get_challenge()).collect_vec())
     }
 }
 
