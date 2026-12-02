@@ -1,6 +1,6 @@
 use std::ops::{RangeBounds, Range, Bound};
 use std::ops::Bound::{Included, Excluded};
-use rand::{CryptoRng, Rng, SeedableRng, rngs::{ThreadRng, StdRng}};
+use rand::Rng;
 
 use feanor_math::integer::BigIntRing;
 use feanor_math::ring::{El, RingStore, RingExtension};
@@ -12,6 +12,8 @@ pub type Coeff<P> = El<CoeffRing<P>>;
 
 
 pub mod matmul;
+
+pub mod fiatshamir;
 
 
 pub const ZZbig: BigIntRing = BigIntRing::RING;
@@ -119,56 +121,6 @@ pub fn int_from_bits<I>(bits: I) -> usize
 }
 
 
-pub struct FiatShamirSim<RNG: Rng + CryptoRng> {
-    rng: RNG
-}
-
-impl<RNG: Rng + CryptoRng> FiatShamirSim<RNG> {
-    pub fn challenge<R: RingStore<Type: FiniteRing>>(&mut self, ring: &R) -> El<R> {
-        let mut el = ring.random_element(|| self.rng.next_u64());
-        while ring.is_zero(&el) {
-            el = ring.random_element(|| self.rng.next_u64());
-        }
-        el
-    }
-
-    pub fn get_rng(&mut self) -> &mut RNG { &mut self.rng }
-}
-
-impl FiatShamirSim<StdRng> {
-    fn new_rng() -> StdRng {
-        StdRng::seed_from_u64(69)
-    }
-    pub fn new() -> Self {
-        Self { rng: Self::new_rng() }
-    }
-    pub fn reset(&mut self) {
-        self.rng = Self::new_rng()
-    }
-}
-
-impl FiatShamirSim<ThreadRng> {
-    fn new_rng() -> ThreadRng {
-        rand::rng()
-    }
-    pub fn new() -> Self {
-        Self { rng: Self::new_rng() }
-    }
-    pub fn reset(&mut self) {
-        self.rng = Self::new_rng()
-    }
-}
-
-// TODO: is this not possible with derive?
-impl<RNG: Rng + CryptoRng + Clone> Clone for FiatShamirSim<RNG> {
-    fn clone(&self) -> Self {
-        Self {
-            rng: self.rng.clone()
-        }
-    } 
-}
-
-
 pub fn test_rot<R: RingStore>(ring: &R, inp: &Vec<El<R>>, out: &Vec<El<R>>, by: usize) {
     assert!(inp.len() == out.len());
     assert!((0..inp.len()).all(|i| ring.eq_el(&inp[i], &out[(i+by)%out.len()])))
@@ -229,23 +181,5 @@ mod tests {
             xs[n / 2] = field.zero();
             assert!(batch_invert(&field, &xs).is_none());
         }
-    }
-
-    #[test]
-    fn test_util_fiatshamirsim() {
-
-        let N = 10;
-        let field = Zn::new(65537).as_field().ok().unwrap();
-
-        let mut fs1 = FiatShamirSim::<StdRng>::new();
-        let mut fs2 = FiatShamirSim::<StdRng>::new();
-
-        (0..N).all(|_| field.eq_el(&fs1.challenge(&field), &fs2.challenge(&field)));
-
-        (0..N).for_each(|_| {fs1.challenge(&field);});
-
-        let mut fs3 = fs1.clone();
-
-        (0..N).all(|_| field.eq_el(&fs1.challenge(&field), &fs3.challenge(&field)));
     }
 }

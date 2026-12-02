@@ -4,6 +4,7 @@ use tracing::instrument;
 
 use feanor_math::ring::{El, RingBase, RingStore, RingExtension};
 use feanor_math::rings::finite::FiniteRing;
+use feanor_math::serialization::SerializableElementRing;
 use feanor_math::field::{Field, FieldStore};
 use feanor_math::homomorphism::Homomorphism;
 use feanor_math::rings::multivariate::{
@@ -11,6 +12,7 @@ use feanor_math::rings::multivariate::{
     multivariate_impl::MultivariatePolyRingImpl
 };
 
+use crate::util::fiatshamir::{Transcript, ring_els_to_bytes};
 use crate::multilinear::{
     MultilinearWeight,
     sum_over_hypercube, evaluate_at_fromevals_inplace,
@@ -39,6 +41,11 @@ impl<'a, F: RingStore<Type: Field>, const M: usize> PolyEvals<F, M>
     
     fn at_zero(&self) -> &El<F> {
         &self.eval01[0]
+    }
+
+    // all evaluations, at 0, 1 and the other points, i.e. the message of the prover
+    pub fn values(&self) -> impl Iterator<Item = &El<F>> {
+        self.eval01.iter().chain(self.evals.iter())
     }
 
     fn at_one(&self) -> &El<F> {
@@ -126,6 +133,13 @@ pub trait SumcheckBase<const D: usize>
     fn varcount(&self) -> usize;
     fn get_challenge(&self) -> El<Self::F>;
     fn get_other_eval_points(&self) -> [i32; D - 1];
+
+    // absorbs the raw data of a message of the prover (a round polynomial or the final claims,
+    // see ring_els_to_bytes) into the transcript from which get_challenge draws, before the
+    // challenges that depend on it (see Transcript). There is no default, so that every base
+    // decides where its messages go, e.g. nowhere if the caller draws the challenges and absorbs
+    // the messages itself (as a PCS)
+    fn absorb(&self, data: &[u8]);
 
     // the multilinear weight w of the sumcheck, whose values are the scalars of
     // Sumcheck::compute_term (see scalar_pairs), or None if w = 1. compute_round extrapolates the
@@ -287,6 +301,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
     #[instrument(skip_all)]
     fn prove(&self, sum: Option<El<SCF<Self,D,N>>>)
         -> (Vec<El<SCF<Self,D,N>>>, SumcheckProof<SCF<Self,D,N>, {D - 1}>)
+        where <SCF<Self,D,N> as RingStore>::Type: SerializableElementRing
     {
         let field = self.get_base().field();
 
@@ -296,6 +311,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
         let mut tmpsum = sum;
         for i in 0..rounds {
             let hdi = self.compute_round(&challvec, tmpsum.take());
+            self.get_base().absorb(&ring_els_to_bytes(field, hdi.values()));
             let chall = self.get_base().get_challenge();
             // the claim of the next round, with which it saves one evaluation
             if i + 1 < rounds { tmpsum = Some(hdi.interp(field, &chall)) };
@@ -305,13 +321,14 @@ pub trait Sumcheck<const D: usize, const N: usize>
         }
 
         // the final evaluations
-        let claimed = if Self::TE() {
+        let claimed: Vec<_> = if Self::TE() {
             self.fold_workspaces(&challvec, 1);
             self.get_workspace().into_iter().map(|wsi| wsi.take().swap_remove(0)).collect()
         } else {
             self.get_reference().into_iter().map(|refi|
                 evaluate_at_fromevals(field, rounds, &challvec, refi).pop().unwrap()).collect()
         };
+        self.get_base().absorb(&ring_els_to_bytes(field, claimed.iter()));
 
         (challvec, SumcheckProof { msgs, claimed })
     }
@@ -324,6 +341,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
     fn verify(base: &Self::SCB, sum: El<SCF<Self,D,N>>,
         proof: &SumcheckProof<SCF<Self,D,N>, {D - 1}>)
         -> Option<(Vec<El<SCF<Self,D,N>>>, Vec<El<SCF<Self,D,N>>>)>
+        where <SCF<Self,D,N> as RingStore>::Type: SerializableElementRing
     {
         let field = base.field();
 
@@ -333,11 +351,14 @@ pub trait Sumcheck<const D: usize, const N: usize>
         // the claim of the current round, of which the first one is the claimed sum
         let mut claim = sum;
         for msg in &proof.msgs {
+            base.absorb(&ring_els_to_bytes(field, msg.values()));
             if !field.eq_el(&field.add(msg.at(field, 0), msg.at(field, 1)), &claim) { return None };
             let chall = base.get_challenge();
             claim = msg.interp(field, &chall);
             challvec.insert(0, chall);
         }
+
+        base.absorb(&ring_els_to_bytes(field, proof.claimed.iter()));
 
         // the value of the weight at the challenges, or one without a weight
         let scalars = base.get_weight().map_or_else(|| vec![field.one()],
@@ -350,28 +371,23 @@ pub trait Sumcheck<const D: usize, const N: usize>
 
 
 // the base of a product sumcheck sum_x g(x) w(x) of two tables, which has no weight, with the
-// generator of its challenges if the sumcheck draws them itself (as Sumcheck::prove and verify
-// do), and without one if the caller draws them (e.g. a PCS)
+// transcript of the run if the sumcheck draws its challenges and absorbs its messages itself (as
+// Sumcheck::prove and verify do), and without one if the caller does (e.g. a PCS)
 pub struct ProductSumcheckBase<'a, F>
     where F: RingStore
 {
     field: &'a F,
     varcount: usize,
-    challenges: Option<Box<dyn Fn() -> El<F> + 'a>>
+    fs: Option<Transcript>
 }
 
 impl<'a, F> ProductSumcheckBase<'a, F>
     where F: RingStore
 {
-    // without a challenge generator
-    pub fn new(field: &'a F, varcount: usize) -> Self {
-        Self { field, varcount, challenges: None }
-    }
-
-    pub fn with_challenges(field: &'a F, varcount: usize,
-        challenges: impl Fn() -> El<F> + 'a) -> Self
-    {
-        Self { field, varcount, challenges: Some(Box::new(challenges)) }
+    // with the transcript fs of the run, or without one if the caller draws the challenges and
+    // absorbs the messages
+    pub fn new(field: &'a F, varcount: usize, fs: Option<&Transcript>) -> Self {
+        Self { field, varcount, fs: fs.cloned() }
     }
 }
 
@@ -389,7 +405,13 @@ impl<'a, F> SumcheckBase<2> for ProductSumcheckBase<'a, F>
     }
 
     fn get_challenge(&self) -> El<F> {
-        (self.challenges.as_ref().expect("the challenges of this sumcheck are drawn by the caller"))()
+        self.fs.as_ref().expect("the challenges of this sumcheck are drawn by the caller")
+            .challenge(self.field)
+    }
+
+    // without a transcript, the caller absorbs the messages
+    fn absorb(&self, data: &[u8]) {
+        if let Some(fs) = &self.fs { fs.absorb(data) }
     }
 
     fn get_other_eval_points(&self) -> [i32; 1] {
@@ -421,7 +443,7 @@ impl<'a, F> ProductSumcheck<'a, F>
 {
     // with a base without a challenge generator, for callers that draw the challenges
     pub fn new(field: &'a F, g: &'a [El<F>], w: Vec<El<F>>) -> Self {
-        Self::from_base(ProductSumcheckBase::new(field, g.len().ilog2() as usize), g, w)
+        Self::from_base(ProductSumcheckBase::new(field, g.len().ilog2() as usize, None), g, w)
     }
 
     // with the given base, e.g. one whose challenge generator Sumcheck::prove and verify draw from

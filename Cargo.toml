@@ -11,6 +11,7 @@ rand = "0.9.3"
 rand_distr = "0.5.1"
 rand_seeder = "0.5.0"
 tracing = "0.1.43"
+postcard = "1.1.3"
 
 [dev-dependencies]
 tracing-chrome = "0.7.2"

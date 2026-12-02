@@ -16,7 +16,7 @@ use crate::{
     },
     lattice::{gen_infbnd, gen_vector_dgauss, gen_vector_latrejsampl, norm2, RejSamplModes},
     util::{
-        gen_vector, gen_random, FiatShamirSim, ZZbig,
+        gen_vector, gen_random, ZZbig, fiatshamir::FiatShamirSim,
         matmul::{MatrixMul, SparseMatrixMul, DenseMatrixMul},
     }
 };

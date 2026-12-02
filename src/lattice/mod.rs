@@ -14,7 +14,7 @@ use feanor_math::ordered::OrderedRingStore;
 
 use crate::{
     FSRng,
-    util::{gen_vector, FiatShamirSim, ZZbig}
+    util::{gen_vector, ZZbig, fiatshamir::FiatShamirSim}
 };
 
 

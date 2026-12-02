@@ -1,13 +1,12 @@
 use std::alloc::Global;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use itertools::Itertools;
-use rand::Rng;
 
 use tracing::instrument;
 use feanor_math::integer::IntegerRingStore;
 use feanor_math::ring::{RingStore, El};
 use feanor_math::field::Field;
+use feanor_math::serialization::SerializableElementRing;
 use feanor_math::rings::finite::{FiniteRing, FiniteRingStore};
 use feanor_math::algorithms::unity_root::get_prim_root_of_unity_pow2;
 use feanor_math::rings::multivariate::{
@@ -15,9 +14,9 @@ use feanor_math::rings::multivariate::{
     multivariate_impl::MultivariatePolyRingImpl
 };
 
-use crate::FSRng;
-use crate::util::{Coeff, FiatShamirSim, ZZbig, expected_distinct, avg_merkle_multiproof_bits,
+use crate::util::{Coeff, CoeffRing, ZZbig, expected_distinct, avg_merkle_multiproof_bits,
     matmul::MatrixMul};
+use crate::util::fiatshamir::{Transcript, Root, ring_els_to_bytes};
 use crate::codes::{
     LinearCode,
     foldablecodes::{FoldableCode, RSFoldableCode}
@@ -60,6 +59,8 @@ use crate::commit::basefold::{BaseFoldCommitment, BaseFoldSumcheck, BSCF, Weight
 pub struct WhirProof<R: RingStore<Type: Field>> {
     // the oracles f_1, .., f_{M-1}
     pub code_els: Vec<Vec<El<R>>>,
+    // their roots, which the verifier absorbs instead of the oracles
+    pub code_roots: Vec<Root>,
     // the out-of-domain answers of f_0, .., f_{M-1}. Those of f_0 belong to the commitment in
     // [ACFY24b, Sec. 2.2 and Construction 7.4, item 2] and in the public implementation
     // (Config::commit, initial_out_domain_samples), which sample them right after the oracle, so
@@ -78,6 +79,7 @@ impl<R: RingStore<Type: Field>> WhirProof<R> {
         let clonevec = |v: &Vec<El<R>>| v.iter().map(|el| ring.clone_el(el)).collect();
         Self {
             code_els: self.code_els.iter().map(clonevec).collect(),
+            code_roots: self.code_roots.clone(),
             ood_els: self.ood_els.iter().map(clonevec).collect(),
             sumcheck_els: self.sumcheck_els.iter().map(|poly| poly.clone(ring)).collect(),
             final_poly: clonevec(&self.final_poly)
@@ -138,7 +140,6 @@ impl WhirSoundness {
 pub struct WhirPCS<'a, SC>
     where SC: BaseFoldSumcheck<'a>
 {
-    fs: RefCell<FiatShamirSim<FSRng>>,
     polyring: MultivariatePolyRingImpl<BSCF<SC>>,
     // the code of f_i for i in 0..M, where f_0 is the commitment
     codes: Vec<RSFoldableCode<'a, BSCF<SC>>>,
@@ -179,10 +180,6 @@ impl<'a, SC> WhirPCS<'a, SC>
         self.codes[i].k0().ilog2() as usize + self.codes[i].d()
     }
 
-    fn get_index_challenge(&self, n: usize) -> usize {
-        self.fs.borrow_mut().get_rng().random_range(0..n)
-    }
-
     // the folding level of f_i after its k_i rounds, at which f_i is queried
     fn folded_level(&self, i: usize) -> usize {
         self.codes[i].d() - self.ks[i]
@@ -201,20 +198,37 @@ impl<'a, SC> WhirPCS<'a, SC>
 impl<'a, SC> WhirPCS<'a, SC>
     where SC: BaseFoldSumcheck<'a>, <BSCF<SC> as RingStore>::Type: FiniteRing
 {
-    pub fn reset_fs(&self) {
-        self.fs.borrow_mut().reset()
+    // the final queries into the folding of f_{M-1}, drawn after all messages of the prover. The
+    // verifier checks them against the final polynomial, and the prover draws them as well (at
+    // the end of eval, where it would open them in its Merkle tree), so that both transcripts end
+    // in the same state
+    fn draw_final_queries(&self, fs: &Transcript) -> Vec<usize> {
+        let last = &self.codes[self.ks.len() - 1];
+        (0..self.queries[self.ks.len() - 1]).map(|_| fs.index_challenge(last.n(0))).collect()
+    }
+
+    // absorbs the statement of an opening, i.e. the commitment and the claimed sums of the
+    // constraints, before its first challenge (see BaseFoldPCS::absorb_statement)
+    fn absorb_statement<'c>(&self, com: &BaseFoldCommitment<BSCF<SC>>,
+        sigmas: impl IntoIterator<Item = &'c El<BSCF<SC>>>, fs: &Transcript)
+        where El<BSCF<SC>>: 'c, <BSCF<SC> as RingStore>::Type: SerializableElementRing
+    {
+        fs.absorb(&com.root);
+        fs.absorb(&ring_els_to_bytes(self.field(), sigmas));
     }
 
     // the prover of k rounds of a sumcheck with the round polynomials of compute_round, which
     // updates sum, the round polynomials and the challenges (latest first)
     fn sumcheck_rounds<P>(&self, k: usize, compute_round: P, sum: &mut El<BSCF<SC>>,
-        polys: &mut Vec<PolyEvals<BSCF<SC>, 1>>, challvec: &mut Vec<El<BSCF<SC>>>)
-        where P: Fn(&[El<BSCF<SC>>], Option<El<BSCF<SC>>>) -> PolyEvals<BSCF<SC>, 1>
+        polys: &mut Vec<PolyEvals<BSCF<SC>, 1>>, challvec: &mut Vec<El<BSCF<SC>>>, fs: &Transcript)
+        where P: Fn(&[El<BSCF<SC>>], Option<El<BSCF<SC>>>) -> PolyEvals<BSCF<SC>, 1>,
+              <BSCF<SC> as RingStore>::Type: SerializableElementRing
     {
         let f = self.field();
         for l in 0..k {
             let h = compute_round(&challvec[..l], Some(f.clone_el(sum)));
-            let chall = self.fs.borrow_mut().challenge(f);
+            fs.absorb(&ring_els_to_bytes(f, h.values()));
+            let chall = fs.challenge(f);
             *sum = h.interp(f, &chall);
             polys.push(h);
             challvec.insert(0, chall);
@@ -289,7 +303,6 @@ impl<'a, F, SC> WhirPCS<'a, SC>
             varcount, 0, (0, 0), Global);
 
         Self {
-            fs: RefCell::new(FiatShamirSim::<FSRng>::new()),
             polyring,
             codes,
             ks,
@@ -313,12 +326,9 @@ impl<'a, 'b, SC> MultilinearPCS<'b> for WhirPCS<'a, SC>
         &self.polyring
     }
 
-    fn get_challenge(&self) -> Coeff<Self::Poly> {
-        self.fs.borrow_mut().challenge(self.coeffring())
-    }
-
-    fn commit(&self, poly: &[Coeff<Self::Poly>]) -> Self::C {
-        BaseFoldCommitment { code_el: self.codes[0].encode(poly) }
+    fn commit(&self, poly: &[Coeff<Self::Poly>]) -> Self::C
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing {
+        BaseFoldCommitment::new(self.field(), self.codes[0].encode(poly))
     }
 
     // whether com is the commitment to the polynomial with the coefficients poly
@@ -330,24 +340,27 @@ impl<'a, 'b, SC> MultilinearPCS<'b> for WhirPCS<'a, SC>
     }
 
     fn eval_slow(&self, _com: &Self::C, _z: &[Coeff<Self::Poly>], _y: Coeff<Self::Poly>,
-        _poly: &El<Self::Poly>) -> Self::P
+        _poly: &El<Self::Poly>, _fs: &Transcript) -> Self::P
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         unimplemented!("use WhirPCS::eval")
     }
 
     fn verify(&self, com: &Self::C, z: &[Coeff<Self::Poly>], y: Coeff<Self::Poly>,
-        poly: &[Coeff<Self::Poly>], proof: Self::P) -> bool
+        poly: &[Coeff<Self::Poly>], proof: Self::P, fs: &Transcript) -> bool
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         let w = MultilinearBasis::new(self.coeffring(), z);
-        self.weighted_verify(com, vec![(&w as &dyn MultilinearWeight<_>, y)], poly, proof)
+        self.weighted_verify(com, vec![(&w as &dyn MultilinearWeight<_>, y)], poly, proof, fs)
     }
 
     fn eval(&'b self, com: &Self::C, z: Vec<Coeff<Self::Poly>>,
         y: Coeff<Self::Poly>, polycoeff: Option<&'b [Coeff<Self::Poly>]>,
-        polyeval: Option<&'b [Coeff<Self::Poly>]>) -> Self::P
+        polyeval: Option<&'b [Coeff<Self::Poly>]>, fs: &Transcript) -> Self::P
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         let w = MultilinearBasis::new(self.coeffring(), &z);
-        self.weighted_eval(com, vec![(&w as &dyn MultilinearWeight<_>, y)], polycoeff, polyeval)
+        self.weighted_eval(com, vec![(&w as &dyn MultilinearWeight<_>, y)], polycoeff, polyeval, fs)
     }
 }
 
@@ -358,7 +371,8 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
     #[instrument(skip_all)]
     fn weighted_verify(&self, com: &Self::C,
         constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, Coeff<Self::Poly>)>,
-        _poly: &[Coeff<Self::Poly>], proof: Self::P) -> bool
+        _poly: &[Coeff<Self::Poly>], proof: Self::P, fs: &Transcript) -> bool
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         let f = self.field();
         let vc = self.polyring.indeterminate_count();
@@ -367,7 +381,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
 
         if constraints.is_empty() || constraints.iter().any(|(w, _)| w.varcount() != vc) ||
             com.code_el.len() != self.codes[0].n(self.codes[0].d()) ||
-            proof.code_els.len() != M - 1 || proof.ood_els.len() != M ||
+            proof.code_els.len() != M - 1 || proof.code_roots.len() != M - 1 || proof.ood_els.len() != M ||
             (0..M).any(|i| proof.ood_els[i].len() != self.ood[i]) ||
             proof.sumcheck_els.len() != vc - logk0 || proof.final_poly.len() != 1 << logk0 ||
             (1..M).any(|i| proof.code_els[i - 1].len() != self.codes[i].n(self.codes[i].d()))
@@ -386,8 +400,9 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
             let mut res = true;
             for _ in 0..k {
                 let h = rounds.next().unwrap();
+                fs.absorb(&ring_els_to_bytes(f, h.values()));
                 res &= f.eq_el(sum, &f.add(h.at(f, 0), h.at(f, 1)));
-                let chall = self.get_challenge();
+                let chall = fs.challenge(f);
                 *sum = h.interp(f, &chall);
                 challvec.insert(0, chall);
             }
@@ -395,13 +410,15 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
         };
 
         // iteration 0 proves the constraints together with the out-of-domain samples of f_0
+        self.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
         let oodpoints0 = (0..self.ood[0]).map(|_|
-            (0..vc).map(|_| self.get_challenge()).collect_vec()).collect_vec();
+            (0..vc).map(|_| fs.challenge(f)).collect_vec()).collect_vec();
+        fs.absorb(&ring_els_to_bytes(f, proof.ood_els[0].iter()));
         let oodweights = oodpoints0.iter().map(|q| MultilinearBasis::new(f, q)).collect_vec();
         let mut constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)> = constraints;
         constraints.extend(oodweights.iter().map(|w| w as &dyn MultilinearWeight<_>)
             .zip(proof.ood_els[0].iter().map(|el| f.clone_el(el))));
-        let (mut sum, weights) = self.combine_constraints(constraints);
+        let (mut sum, weights) = self.combine_constraints(constraints, fs);
         let mut res = check_rounds(self.ks[0], &mut sum, &mut challvec);
 
         // the eq-constraints f_i(q) = v of the iterations 1.., with their combination coefficients,
@@ -410,12 +427,14 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
         let mut topcode: &[El<BSCF<SC>>] = &com.code_el;
         for i in 1..M {
             let mi = self.varcount_at(i);
+            fs.absorb(&proof.code_roots[i - 1]);
             let oodpoints = (0..self.ood[i]).map(|_|
-                (0..mi).map(|_| self.get_challenge()).collect_vec()).collect_vec();
+                (0..mi).map(|_| fs.challenge(f)).collect_vec()).collect_vec();
+            fs.absorb(&ring_els_to_bytes(f, proof.ood_els[i].iter()));
             let prev = &self.codes[i - 1];
             let lev = self.folded_level(i - 1);
             let positions = (0..self.queries[i - 1]).map(|_|
-                self.get_index_challenge(prev.n(lev))).collect_vec();
+                fs.index_challenge(prev.n(lev))).collect_vec();
 
             // the challenges of iteration i - 1, in the order they were drawn
             let alphas = challvec[..self.ks[i - 1]].iter().rev().collect_vec();
@@ -423,7 +442,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
                 f.clone_el(el))).chain(positions.into_iter().map(|j| (prev.query_point(lev, j),
                     fold_at(prev, topcode, lev + self.ks[i - 1], j, &alphas)))).collect_vec();
             // the claim of iteration i - 1 keeps coefficient one
-            let coeffs = self.get_combination_challenge(1 + points.len());
+            let coeffs = self.get_combination_challenge(1 + points.len(), fs);
             for ((point, val), c) in points.into_iter().zip(coeffs.into_iter().skip(1)) {
                 f.add_assign(&mut sum, f.mul_ref(&c, &val));
                 eqconstraints.push((point, c));
@@ -436,8 +455,8 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
         // the final queries: the folding of f_{M-1} agrees with the encoding of the final
         // polynomial in the base code, of which only the queried positions are computed
         let last = &self.codes[M - 1];
-        let positions = (0..self.queries[M - 1]).map(|_|
-            self.get_index_challenge(last.n(0))).collect_vec();
+        fs.absorb(&ring_els_to_bytes(f, proof.final_poly.iter()));
+        let positions = self.draw_final_queries(fs);
         let alphas = challvec[..self.ks[M - 1]].iter().rev().collect_vec();
         let genr = last.G0code().generator();
         res &= positions.into_iter().all(|j| {
@@ -463,7 +482,8 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
     fn weighted_eval(&'b self, com: &Self::C,
         constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, Coeff<Self::Poly>)>,
         _polycoeff: Option<&'b [Coeff<Self::Poly>]>,
-        polyeval: Option<&'b [Coeff<Self::Poly>]>) -> Self::P
+        polyeval: Option<&'b [Coeff<Self::Poly>]>, fs: &Transcript) -> Self::P
+        where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         let polyeval = polyeval.expect("WhirPCS::eval needs the hypercube evaluations");
         let vc = self.polyring.indeterminate_count();
@@ -473,28 +493,30 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
         let M = self.ks.len();
         let logk0 = self.codes[0].k0().ilog2() as usize;
 
-        let fsclone = self.fs.borrow().clone();
-
         let mut polys: Vec<PolyEvals<BSCF<SC>, 1>> = Vec::with_capacity(vc - logk0);
         let mut proofcodes: Vec<Vec<El<BSCF<SC>>>> = Vec::with_capacity(M - 1);
+        let mut coderoots: Vec<Root> = Vec::with_capacity(M - 1);
         let mut oodels: Vec<Vec<El<BSCF<SC>>>> = Vec::with_capacity(M);
         let mut challvec: Vec<El<BSCF<SC>>> = Vec::with_capacity(vc - logk0);
 
         // iteration 0 proves the constraints together with the out-of-domain samples of f_0, after
         // which f_1 = p(., alpha_0) and W_1 = W_0(., alpha_0)
+        // every message is absorbed where it is sent, in the order weighted_verify absorbs it
+        self.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
         let oodpoints0 = (0..self.ood[0]).map(|_|
-            (0..vc).map(|_| self.get_challenge()).collect_vec()).collect_vec();
+            (0..vc).map(|_| fs.challenge(f)).collect_vec()).collect_vec();
         oodels.push(oodpoints0.iter().map(|q|
             evaluate_at_fromevals(f, vc, q, polyeval).pop().unwrap()).collect());
+        fs.absorb(&ring_els_to_bytes(f, oodels[0].iter()));
         let oodweights = oodpoints0.iter().map(|q| MultilinearBasis::new(f, q)).collect_vec();
         let mut constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)> = constraints;
         constraints.extend(oodweights.iter().map(|w| w as &dyn MultilinearWeight<_>)
             .zip(oodels[0].iter().map(|el| f.clone_el(el))));
-        let (mut sum, weights) = self.combine_constraints(constraints);
+        let (mut sum, weights) = self.combine_constraints(constraints, fs);
         let [mut g, mut w] = {
             let wsc = WeightedSumcheck::<SC>::new(f, polyeval, &weights);
             self.sumcheck_rounds(self.ks[0], |challs, s| wsc.compute_round(challs, s), &mut sum,
-                &mut polys, &mut challvec);
+                &mut polys, &mut challvec, fs);
             wsc.fold_last(&challvec)
         };
 
@@ -505,16 +527,18 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
             let mut coeffs = g.iter().map(|el| f.clone_el(el)).collect_vec();
             evals_to_coeffs_inplace(f, mi, &mut coeffs);
             proofcodes.push(self.codes[i].encode(&coeffs));
+            coderoots.push(fs.absorb_oracle(&ring_els_to_bytes(f, &proofcodes[i - 1])));
 
             // the out-of-domain samples and the shift queries into f_{i-1}, whose answers the
             // verifier computes by folding f_{i-1}
             let oodpoints = (0..self.ood[i]).map(|_|
-                (0..mi).map(|_| self.get_challenge()).collect_vec()).collect_vec();
+                (0..mi).map(|_| fs.challenge(f)).collect_vec()).collect_vec();
             oodels.push(oodpoints.iter().map(|q| evaluate_at_fromevals(f, mi, q, &g).pop().unwrap()).collect());
+            fs.absorb(&ring_els_to_bytes(f, oodels[i].iter()));
             let prev = &self.codes[i - 1];
             let lev = self.folded_level(i - 1);
             let positions = (0..self.queries[i - 1]).map(|_|
-                self.get_index_challenge(prev.n(lev))).collect_vec();
+                fs.index_challenge(prev.n(lev))).collect_vec();
 
             let prevcode: &[El<BSCF<SC>>] = if i == 1 { &com.code_el } else { &proofcodes[i - 2] };
             let alphas = challvec[..self.ks[i - 1]].iter().rev().collect_vec();
@@ -522,7 +546,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
                 .chain(positions.into_iter().map(|j| (prev.query_point(lev, j),
                     fold_at(prev, prevcode, lev + self.ks[i - 1], j, &alphas)))).collect_vec();
             // the claim of iteration i - 1 keeps coefficient one
-            let coeffs = self.get_combination_challenge(1 + points.len());
+            let coeffs = self.get_combination_challenge(1 + points.len(), fs);
             for ((point, val), c) in points.into_iter().zip(coeffs.into_iter().skip(1)) {
                 f.add_assign(&mut sum, f.mul_ref(&c, &val));
                 w.iter_mut().zip(MultilinearBasis::new(f, &point).evals(&c)).for_each(|(wi, ei)|
@@ -534,18 +558,21 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
             [g, w] = {
                 let psc = ProductSumcheck::new(f, &g, w);
                 self.sumcheck_rounds(self.ks[i], |challs, s| psc.compute_round(challs, s),
-                    &mut sum, &mut polys, &mut challvec);
+                    &mut sum, &mut polys, &mut challvec, fs);
                 psc.fold_last(&challvec[..self.ks[i]])
             };
         }
 
         evals_to_coeffs_inplace(f, logk0, &mut g);
+        fs.absorb(&ring_els_to_bytes(f, g.iter()));
 
-        // reset the FS to the state before eval so that verify can use it
-        self.fs.replace(fsclone);
+        // the final queries of the verifier, at which the prover would open f_{M-1} (see
+        // draw_final_queries)
+        self.draw_final_queries(fs);
 
         WhirProof {
             code_els: proofcodes,
+            code_roots: coderoots,
             ood_els: oodels,
             sumcheck_els: polys,
             final_poly: g
@@ -609,27 +636,37 @@ mod tests {
 
             let com = whir.commit(&coeffs);
             assert!(whir.open(&com, &coeffs));
+            // the verifier absorbs the roots of the oracles from the proof, which every tampered
+            // proof below keeps
+            let pfs = Transcript::new();
             let proof = whir.eval(&com, z.iter().map(|el| field.clone_el(el)).collect(),
-                field.clone_el(&y), Some(&coeffs), Some(&evals));
+                field.clone_el(&y), Some(&coeffs), Some(&evals), &pfs);
 
-            assert!(whir.verify(&com, &z, field.clone_el(&y), &coeffs, proof.clone(field)));
+            let vfs = Transcript::new();
+            assert!(whir.verify(&com, &z, field.clone_el(&y), &coeffs, proof.clone(field), &vfs));
             assert!(!whir.verify(&com, &z, field.add_ref_fst(&y, field.one()), &coeffs,
-                proof.clone(field)));
+                proof.clone(field), &Transcript::new()));
 
+            if !proof.code_roots.is_empty() {
+                // another root of an oracle changes the challenges of the verifier
+                let mut bad = proof.clone(field);
+                bad.code_roots[0][0] ^= 1;
+                assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad, &Transcript::new()));
+            }
             let mut bad = proof.clone(field);
             field.add_assign(&mut bad.final_poly[0], field.one());
-            assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad));
+            assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad, &Transcript::new()));
             if let Some(code) = proof.code_els.first() {
                 // changing a whole oracle is caught by the shift queries
                 let mut bad = proof.clone(field);
                 bad.code_els[0] = code.iter().map(|el| field.add_ref_fst(el, field.one())).collect();
-                assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad));
+                assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad, &Transcript::new()));
             }
             if !proof.ood_els[0].is_empty() {
                 // a wrong out-of-domain answer of f_0 is caught by the sumcheck of iteration 0
                 let mut bad = proof.clone(field);
                 field.add_assign(&mut bad.ood_els[0][0], field.one());
-                assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad));
+                assert!(!whir.verify(&com, &z, field.clone_el(&y), &coeffs, bad, &Transcript::new()));
             }
             let mut badcoeffs = coeffs.iter().map(|el| field.clone_el(el)).collect_vec();
             field.add_assign(&mut badcoeffs[0], field.one());
@@ -663,17 +700,21 @@ mod tests {
             };
 
             let com = whir.commit(&coeffs);
+            let pfs = Transcript::new();
             let proof = whir.weighted_eval(&com, constraints(&sigma, &y), Some(&coeffs),
-                Some(&evals));
+                Some(&evals), &pfs);
+            let vfs = Transcript::new();
             assert!(whir.weighted_verify(&com, constraints(&sigma, &y), &coeffs,
-                proof.clone(field)));
+                proof.clone(field), &vfs));
             assert!(!whir.weighted_verify(&com, constraints(&field.add_ref_fst(&sigma,
-                field.one()), &y), &coeffs, proof.clone(field)));
+                field.one()), &y), &coeffs, proof.clone(field), &Transcript::new()));
 
             // the weight alone
+            let pfs = Transcript::new();
             let proof = whir.weighted_eval(&com, vec![(&w, field.clone_el(&sigma))], Some(&coeffs),
-                Some(&evals));
-            assert!(whir.weighted_verify(&com, vec![(&w, sigma)], &coeffs, proof));
+                Some(&evals), &pfs);
+            let vfs = Transcript::new();
+            assert!(whir.weighted_verify(&com, vec![(&w, sigma)], &coeffs, proof, &vfs));
         }};
     }
 
