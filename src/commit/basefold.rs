@@ -137,9 +137,87 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
     // prover. The verifier checks the folds at them, and the prover draws them as well (at the end
     // of eval, where it would open them in its Merkle trees), so that both transcripts end in the
     // same state
-    fn draw_queries(&self, fs: &Transcript) -> Vec<usize> {
+    pub fn draw_queries(&self, fs: &Transcript) -> Vec<usize> {
         let n = self.code.n(self.code.d() - 1);
         (0..self.ver_rep.unwrap()).map(|_| fs.index_challenge(n)).collect()
+    }
+
+    // the checks of an opening, given the combined claim sum and weights (combine_constraints),
+    // the challenges of the rounds (in the order they are drawn, r_{d-1} first) and the query
+    // positions (draw_queries): the round polynomials against the claims, the folds of the codes
+    // at the queries, and the final code. This is everything of weighted_verify except the
+    // transcript, so that verifiers with another transcript (e.g. over ciphertexts) can reuse it.
+    // The proof of the constraints does not need the opening of com to poly (open), which the
+    // verifier of a PCS does not know
+    pub fn weighted_check(&self, com: &BaseFoldCommitment<BSCF<SC>>, sum: El<BSCF<SC>>,
+        weights: &[(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)],
+        proof: &BaseFoldProof<BSCF<SC>>, challvec: &[El<BSCF<SC>>], queries: Vec<usize>) -> bool
+    {
+        let d = self.code.d();
+        let f = self.field();
+
+        if proof.code_els.len() != d || proof.code_roots.len() != d || proof.sumcheck_els.len() != d ||
+            challvec.len() != d || queries.len() != self.ver_rep.unwrap() ||
+            (proof.sumcheck_last.len() > 0) == (self.code.k(0) == 1) || weights.is_empty() {
+            return false;
+        }
+
+        // the round polynomials against the claims, starting from the combined claim
+        let mut tmp = sum;
+        for (poly, chall) in proof.sumcheck_els.iter().zip(challvec.iter()) {
+            if !f.eq_el(&tmp, &f.add(poly.at(f, 0), poly.at(f, 1))) {
+                return false;
+            }
+            tmp = poly.interp(f, chall);
+        }
+
+        // the folds of the codes at the queries
+        let mut mu = queries;
+        let mut topcode = &com.code_el;
+        proof.code_els.iter().zip(challvec.iter()).enumerate().all(|(i, (code, chall))| {
+            let dind = d - 1 - i;
+            let t = self.code.t(dind).collect_vec();
+            let inv2t = self.code.inv2t(dind).collect_vec();
+            let mut rescode = (0..self.ver_rep.unwrap()).all(|j| {
+                let interp = interpdeg1_cached(f, t[mu[j]],
+                    &topcode[mu[j]], &topcode[mu[j] + self.code.n(dind)], chall, inv2t[mu[j]]);
+                f.eq_el(&interp, &code[mu[j]])
+            });
+            if dind > 0 {
+                mu.iter_mut().for_each(|mu_el| if *mu_el >= self.code.n(dind - 1) {
+                    *mu_el -= self.code.n(dind - 1);
+                });
+                topcode = &code;
+            } else {
+                rescode &= self.code.G0code().is_code_element(&code);
+            }
+            rescode
+        }) && ({
+            let challvec = challvec.iter().rev().map(|el| f.clone_el(el)).collect_vec();
+            // W(b, challvec) for the k(0) remaining b
+            let mut wevals = combine_weights_partial(f, weights, &challvec);
+
+            if self.code.k(0) == 1 {
+                // TODO: avoid div by zero
+                let tmpenc = self.code.encode(&[f.div(&tmp, &wevals[0])]);
+                (0..self.code.c()).all(|i| f.eq_el(
+                    &tmpenc[i],
+                    &proof.code_els[d - 1][i]
+                ))
+            } else {
+                let encm = self.code.encode(&proof.sumcheck_last);
+                let kappa = self.code.k(0).ilog2() as usize;
+                evalscalars_to_coeffscalars(f, kappa, &mut wevals);
+                let eval = sum_over_hypercube_withscalars(f,
+                    wevals.iter(), proof.sumcheck_last.iter());
+
+                (0..self.code.n(0)).all(|i| {
+                    f.eq_el(&encm[i], &proof.code_els[d - 1][i])
+                })
+                &&
+                f.eq_el(&tmp, &eval)
+            }
+        })
     }
 
     // absorbs the statement of an opening, i.e. the commitment and the claimed sums of the
@@ -298,89 +376,38 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
     where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>,
           BSCF<SC>: Clone, <BSCF<SC> as RingStore>::Type: FiniteRing, 'b: 'a
 {
+    // replays the transcript of weighted_eval (the statement, the round polynomials with their
+    // challenges and the roots of the folded codes, the final message and the queries), and then
+    // runs the checks of weighted_check
     #[instrument(skip_all)]
     fn weighted_verify(&self, com: &Self::C,
         constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, Coeff<Self::Poly>)>,
         _poly: &[Coeff<Self::Poly>], proof: Self::P, fs: &Transcript) -> bool
         where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
-        let d = self.code.d();
         let vc = self.polyring().indeterminate_count();
         let f = self.coeffring();
 
-        if proof.code_els.len() != d || proof.code_roots.len() != d || proof.sumcheck_els.len() != d ||
-            (proof.sumcheck_last.len() > 0) == (self.code.k(0) == 1) ||
-            constraints.is_empty() || constraints.iter().any(|(w, _)| w.varcount() != vc) {
+        if constraints.is_empty() || constraints.iter().any(|(w, _)| w.varcount() != vc) {
             return false;
         }
 
         self.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
-        let (mut tmp, weights) = self.combine_constraints(constraints, fs);
+        let (sum, weights) = self.combine_constraints(constraints, fs);
 
         // the rounds as the prover sent them: the round polynomial, the challenge (sampled in order
         // r_{d-1} -> r_0), with which the prover folds the code, and the root of the folded code
-        let mut challvec: Vec<Coeff<Self::Poly>> = Vec::with_capacity(d);
-        for (poly, root) in proof.sumcheck_els.iter().zip(proof.code_roots.iter()) {
+        let challvec = proof.sumcheck_els.iter().zip(proof.code_roots.iter()).map(|(poly, root)| {
             fs.absorb(&ring_els_to_bytes(f, poly.values()));
-            if !f.eq_el(&tmp, &f.add(poly.at(f, 0), poly.at(f, 1))) {
-                return false;
-            }
             let chall = fs.challenge(f);
-            tmp = poly.interp(f, &chall);
-            challvec.push(chall);
             fs.absorb(root);
-        }
+            chall
+        }).collect_vec();
         fs.absorb(&ring_els_to_bytes(f, proof.sumcheck_last.iter()));
 
-        // the folds of the codes at the queries, which are drawn after all messages of the prover.
-        // The proof of the constraints does not need the opening of com to poly (open), which the
-        // verifier of a PCS does not know
-        let mut mu = self.draw_queries(fs);
-        let mut topcode = &com.code_el;
-        proof.code_els.iter().zip(challvec.iter()).enumerate().all(|(i, (code, chall))| {
-            let dind = d - 1 - i;
-            let t = self.code.t(dind).collect_vec();
-            let inv2t = self.code.inv2t(dind).collect_vec();
-            let mut rescode = (0..self.ver_rep.unwrap()).all(|j| {
-                let interp = interpdeg1_cached(f, t[mu[j]],
-                    &topcode[mu[j]], &topcode[mu[j] + self.code.n(dind)], chall, inv2t[mu[j]]);
-                f.eq_el(&interp, &code[mu[j]])
-            });
-            if dind > 0 {
-                mu.iter_mut().for_each(|mu_el| if *mu_el >= self.code.n(dind - 1) {
-                    *mu_el -= self.code.n(dind - 1);
-                });
-                topcode = &code;
-            } else {
-                rescode &= self.code.G0code().is_code_element(&code);
-            }
-            rescode
-        }) && ({
-            let challvec = challvec.into_iter().rev().collect_vec();
-            // W(b, challvec) for the k(0) remaining b
-            let mut wevals = combine_weights_partial(f, &weights, &challvec);
-
-            if self.code.k(0) == 1 {
-                // TODO: avoid div by zero
-                let tmpenc = self.code.encode(&[f.div(&tmp, &wevals[0])]);
-                (0..self.code.c()).all(|i| f.eq_el(
-                    &tmpenc[i],
-                    &proof.code_els[d - 1][i]
-                ))
-            } else {
-                let encm = self.code.encode(&proof.sumcheck_last);
-                let kappa = self.code.k(0).ilog2() as usize;
-                evalscalars_to_coeffscalars(f, kappa, &mut wevals);
-                let eval = sum_over_hypercube_withscalars(f,
-                    wevals.iter(), proof.sumcheck_last.iter());
-
-                (0..self.code.n(0)).all(|i| {
-                    f.eq_el(&encm[i], &proof.code_els[d - 1][i])
-                })
-                &&
-                f.eq_el(&tmp, &eval)
-            }
-        })
+        // the queries are drawn after all messages of the prover
+        let queries = self.draw_queries(fs);
+        self.weighted_check(com, sum, &weights, &proof, &challvec, queries)
     }
 
     // needs only the hypercube evaluations of p, which the provers borrow for 'a, so they cannot
