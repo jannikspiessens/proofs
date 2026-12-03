@@ -670,11 +670,6 @@ impl<'a, F, const TE: bool> Sumcheck<2, 1> for BaseFoldSumcheckBasic<'a, F, TE>
     fn compute_term(ring: &F, at: [&El<F>; 1], scalar: &El<F>) -> El<F> {
         ring.mul_ref(scalar, &at[0])
     }
-
-    fn final_claim(_field: &F, _ws: &[El<F>], _scalars: &[El<F>]) -> El<F> {
-        // the round polynomials and the final claims are verified by BaseFoldPCS::verify
-        unimplemented!()
-    }
 }
 
 
@@ -806,10 +801,6 @@ impl<'a, F> Sumcheck<2, 1> for BaseFoldSumcheckDoubleEfficient<'a, F>
 
     fn compute_term(ring: &F, at: [&El<F>; 1], scalar: &El<F>) -> El<F> {
         BaseFoldSumcheckBasic::<'a, F, true>::compute_term(ring, at, scalar)
-    }
-
-    fn final_claim(field: &F, ws: &[El<F>], scalars: &[El<F>]) -> El<F> {
-        BaseFoldSumcheckBasic::<'a, F, true>::final_claim(field, ws, scalars)
     }
 }
 

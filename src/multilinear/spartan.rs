@@ -244,6 +244,7 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         // computes from the R1CS
         let M = self.get_M(&rA, &rB, &rC, &rX);
         let [wz, wM] = w.try_into().ok().unwrap();
+        // TODO: replace this by some PCS proof over wM
         field.eq_el(&wM, &evaluate_at_fromevals(field, self.varcount_cols(), &rY, &M).pop().unwrap()) &&
             self.pcs.verify(self.com.as_ref().unwrap(), &rY, wz, self.zcoeff.as_deref().unwrap(),
                 proof.opening, fs)

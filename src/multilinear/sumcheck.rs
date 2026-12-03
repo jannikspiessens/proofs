@@ -206,15 +206,6 @@ pub trait Sumcheck<const D: usize, const N: usize>
     fn compute_term(ring: &SCF<Self,D,N>, at: [&El<SCF<Self,D,N>>; N],
         scalar: &El<SCF<Self,D,N>>) -> El<SCF<Self,D,N>>;
 
-    // the final claim the verifier expects, from the final evaluations ws of the workspaces and
-    // the scalars after all rounds, i.e. the value of the weight at the challenges (one without a
-    // weight)
-    fn final_claim(field: &SCF<Self,D,N>, ws: &[El<SCF<Self,D,N>>], scalars: &[El<SCF<Self,D,N>>])
-        -> El<SCF<Self,D,N>>
-    {
-        Self::compute_term(field, core::array::from_fn(|k| &ws[k]), &scalars[0])
-    }
-
     #[instrument(skip_all)]
     fn compute_round(&self, challs: &[El<SCF<Self,D,N>>],
         sum: Option<El<SCF<Self,D,N>>>) -> PolyEvals<SCF<Self,D,N>, {D - 1}>
@@ -363,7 +354,9 @@ pub trait Sumcheck<const D: usize, const N: usize>
         // the value of the weight at the challenges, or one without a weight
         let scalars = base.get_weight().map_or_else(|| vec![field.one()],
             |w| w.evaluate_partial(&challvec));
-        let rhs = Self::final_claim(field, &proof.claimed, &scalars);
+        // the final claim the verifier expects: the summand at the challenges
+        let rhs = Self::compute_term(field, core::array::from_fn(|k| &proof.claimed[k]),
+            &scalars[0]);
         field.eq_el(&claim, &rhs).then(|| (challvec,
             proof.claimed.iter().map(|el| field.clone_el(el)).collect()))
     }
