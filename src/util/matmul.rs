@@ -18,10 +18,11 @@ pub trait MatrixMul: Clone {
     fn columns(&self) -> usize;
     fn get(&self, i: usize, j: usize) -> &El<Self::R>;
 
-    // TODO: change mul to mulit where can be used
     fn mulit(&self, rhs: &[El<Self::R>]) -> impl Iterator<Item = El<Self::R>>;
 
-    fn mul(&self, rhs: &[El<Self::R>]) -> Vec<El<Self::R>>;
+    fn mul(&self, rhs: &[El<Self::R>]) -> Vec<El<Self::R>> {
+        self.mulit(rhs).collect()
+    }
 
     fn get_map<Rout>(&self, i: usize, j: usize, hom: &CanHom<&Self::R, &Rout>) -> El<Rout>
         where Rout: RingStore, <Rout as RingStore>::Type: CanHomFrom<<Self::R as RingStore>::Type>
@@ -198,14 +199,6 @@ impl<'a, Rg: RingStore> MatrixMul for SparseMatrixMul<'a, Rg> {
         self.data.iter().map(|row| row.iter().fold(self.ring.zero(),
             |acc, (j, el)| self.ring.add(acc, self.ring.mul_ref(el, &rhs[*j]))))
     }
-    // fn mul(&self, rhs: &[El<Rg>]) -> Vec<El<Rg>> {
-    //     debug_assert!(rhs.len() == self.columns());
-    //     (0..self.rows).map(|i| self.data[i].iter().map(|(j, el)|
-    //         self.ring().mul_ref(el, &rhs[*j])).fold(
-    //         self.ring.zero(), |acc, x| self.ring.add(acc, x))).collect::<Vec<_>>()
-    // }
-    
-    fn mul(&self, rhs: &[El<Self::R>]) -> Vec<El<Self::R>> { self.mulit(rhs).collect() }
 }
 
 
@@ -313,8 +306,6 @@ impl<'a, Rg: RingStore> MatrixMul for DenseMatrixMul<'a, Rg> {
         assert!(rhs.len() == self.columns());
         self.submatmul(0..self.rows(), 0..self.columns(), rhs)
     }
-
-    fn mul(&self, rhs: &[El<Self::R>]) -> Vec<El<Rg>> { self.mulit(rhs).collect() }
 }
 
 
@@ -383,8 +374,6 @@ impl<'a, Rg: RingStore> MatrixMul for DiagMatrixMul<'a, Rg> {
         assert!(rhs.len() == self.columns());
         self.data.iter().zip(rhs).map(|(d, r)| self.ring().mul_ref(d, r))
     }
-
-    fn mul(&self, rhs: &[El<Rg>]) -> Vec<El<Rg>> { self.mulit(rhs).collect() }
 }
 
 
@@ -500,7 +489,7 @@ impl<'a, MM: MatrixMul> MatrixMul for RepeatMatrixMul<'a, MM>
                 |acc, (rhschunk, rri)| acc.into_iter().zip(rhschunk).map(|(a, r)|
                     self.ring().add(a, self.ring().mul_ref(r, rri))).collect());
 
-            ri.iter_mut().zip(self.basemm.mul(&tmp)).for_each(|(rii, el)| *rii = el)
+            ri.iter_mut().zip(self.basemm.mulit(&tmp)).for_each(|(rii, el)| *rii = el)
         });
         res
     }

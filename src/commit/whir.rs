@@ -19,14 +19,14 @@ use crate::util::{Coeff, CoeffRing, ZZbig, expected_distinct, avg_merkle_multipr
 use crate::util::fiatshamir::{Transcript, Root, ring_els_to_bytes};
 use crate::codes::{
     LinearCode,
-    foldablecodes::{FoldableCode, RSFoldableCode}
+    foldablecodes::FoldableCode
 };
 use crate::multilinear::{
     MultilinearBasis, MultilinearWeight,
-    evals_to_coeffs_inplace, coeffs_to_evals_inplace, evaluate_at_fromevals,
+    evals_to_coeffs, evals_to_coeffs_inplace, coeffs_to_evals, evaluate_at_fromevals,
     combine_weights_partial,
     sum_over_hypercube_withscalars,
-    sumcheck::{SumcheckBase, Sumcheck, ProductSumcheck, PolyEvals}
+    sumcheck::{SumcheckBase, Sumcheck, ProductSumcheck, SumcheckMessage}
 };
 use crate::commit::{MultilinearPCS, WeightedMultilinearPCS, Proof};
 use crate::commit::basefold::{BaseFoldCommitment, BaseFoldSumcheck, BSCF, WeightedSumcheck,
@@ -69,7 +69,7 @@ pub struct WhirProof<R: RingStore<Type: Field>> {
     // of an opening are drawn in eval from the simulated Fiat–Shamir state
     pub ood_els: Vec<Vec<El<R>>>,
     // the round polynomials of all iterations
-    pub sumcheck_els: Vec<PolyEvals<R, 1>>,
+    pub sumcheck_els: Vec<SumcheckMessage<R, 1>>,
     // the coefficients of the final polynomial (k0 of them)
     pub final_poly: Vec<El<R>>
 }
@@ -134,7 +134,7 @@ impl WhirSoundness {
 }
 
 
-// unlike BaseFoldPCS, fixed to the smooth Reed–Solomon codes of RSFoldableCode::new_smooth: the
+// unlike BaseFoldPCS, fixed to the smooth Reed–Solomon codes of FoldableCode::new_smooth: the
 // soundness of WHIR (and the choice of the queries and out-of-domain samples in WhirSoundness)
 // relies on mutual correlated agreement of RS codes and on folding RS codewords on smooth domains
 pub struct WhirPCS<'a, SC>
@@ -142,7 +142,7 @@ pub struct WhirPCS<'a, SC>
 {
     polyring: MultivariatePolyRingImpl<BSCF<SC>>,
     // the code of f_i for i in 0..M, where f_0 is the commitment
-    codes: Vec<RSFoldableCode<'a, BSCF<SC>>>,
+    codes: Vec<FoldableCode<'a, BSCF<SC>>>,
     // the folding factors k_i, which sum to m - log k0
     ks: Vec<usize>,
     // the number of queries t_i into f_i (shift queries for i < M - 1, final queries for M - 1)
@@ -159,7 +159,7 @@ impl<'a, SC> WhirPCS<'a, SC>
         self.codes[0].ring()
     }
 
-    pub fn codes(&self) -> &[RSFoldableCode<'a, BSCF<SC>>] {
+    pub fn codes(&self) -> &[FoldableCode<'a, BSCF<SC>>] {
         &self.codes
     }
 
@@ -220,8 +220,8 @@ impl<'a, SC> WhirPCS<'a, SC>
     // the prover of k rounds of a sumcheck with the round polynomials of compute_round, which
     // updates sum, the round polynomials and the challenges (latest first)
     fn sumcheck_rounds<P>(&self, k: usize, compute_round: P, sum: &mut El<BSCF<SC>>,
-        polys: &mut Vec<PolyEvals<BSCF<SC>, 1>>, challvec: &mut Vec<El<BSCF<SC>>>, fs: &Transcript)
-        where P: Fn(&[El<BSCF<SC>>], Option<El<BSCF<SC>>>) -> PolyEvals<BSCF<SC>, 1>,
+        polys: &mut Vec<SumcheckMessage<BSCF<SC>, 1>>, challvec: &mut Vec<El<BSCF<SC>>>, fs: &Transcript)
+        where P: Fn(&[El<BSCF<SC>>], Option<El<BSCF<SC>>>) -> SumcheckMessage<BSCF<SC>, 1>,
               <BSCF<SC> as RingStore>::Type: SerializableElementRing
     {
         let f = self.field();
@@ -291,7 +291,7 @@ impl<'a, F, SC> WhirPCS<'a, SC>
             // setup of code 0 (at 2^15: 131038 against 65534 entries, 5.6 ms against 3.2 ms),
             // once in new. Sharing a single table would need a foldable code with shared, strided
             // storage
-            codes.push(RSFoldableCode::new_smooth(field, k0, 1 << logci, mi - logk0, &omegai));
+            codes.push(FoldableCode::new_smooth(field, k0, 1 << logci, mi - logk0, &omegai));
             let rate = 1. / (1 << logci) as f64;
             queries.push(soundness.queries(sec, rate));
             ood.push(soundness.ood_samples(sec, rate, mi, fieldbits));
@@ -324,6 +324,10 @@ impl<'a, 'b, SC> MultilinearPCS<'b> for WhirPCS<'a, SC>
 
     fn polyring(&self) -> &Self::Poly {
         &self.polyring
+    }
+
+    fn proofsize(&self) -> usize {
+        WhirPCS::proofsize(self)
     }
 
     fn commit(&self, poly: &[Coeff<Self::Poly>]) -> Self::C
@@ -467,8 +471,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
 
         // the final claim: sum = sum_b W(b) f_M(b), with W(b) = sum_j c_j w_j(b, challvec) +
         // sum_{(q, c)} c eq(q, (b, challvec[..])) over the eq-constraints
-        let mut evals = proof.final_poly.iter().map(|el| f.clone_el(el)).collect_vec();
-        coeffs_to_evals_inplace(f, logk0, &mut evals);
+        let evals = coeffs_to_evals(f, logk0, &proof.final_poly);
         let mut w = combine_weights_partial(f, &weights, &challvec);
         for (q, c) in eqconstraints {
             let r = &challvec[..(q.len() - logk0)];
@@ -493,7 +496,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
         let M = self.ks.len();
         let logk0 = self.codes[0].k0().ilog2() as usize;
 
-        let mut polys: Vec<PolyEvals<BSCF<SC>, 1>> = Vec::with_capacity(vc - logk0);
+        let mut polys: Vec<SumcheckMessage<BSCF<SC>, 1>> = Vec::with_capacity(vc - logk0);
         let mut proofcodes: Vec<Vec<El<BSCF<SC>>>> = Vec::with_capacity(M - 1);
         let mut coderoots: Vec<Root> = Vec::with_capacity(M - 1);
         let mut oodels: Vec<Vec<El<BSCF<SC>>>> = Vec::with_capacity(M);
@@ -524,8 +527,7 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
             let mi = self.varcount_at(i);
 
             // the oracle f_i
-            let mut coeffs = g.iter().map(|el| f.clone_el(el)).collect_vec();
-            evals_to_coeffs_inplace(f, mi, &mut coeffs);
+            let coeffs = evals_to_coeffs(f, mi, &g);
             proofcodes.push(self.codes[i].encode(&coeffs));
             coderoots.push(fs.absorb_oracle(&ring_els_to_bytes(f, &proofcodes[i - 1])));
 
@@ -585,8 +587,8 @@ impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for WhirPCS<'a, SC>
 // with challs (in the order they were drawn), from the 2^(challs.len()) values at the positions
 // j + s n(lev - challs.len()) of the codeword. Level l + 1 pairs position p with p + n(l), so after
 // folding l levels, the values of index s and s + half are such a pair
-fn fold_at<C: FoldableCode<R: RingStore<Type: Field>>>(code: &C, codeword: &[El<C::R>], lev: usize,
-    j: usize, challs: &[&El<C::R>]) -> El<C::R>
+fn fold_at<F: RingStore<Type: Field>>(code: &FoldableCode<'_, F>, codeword: &[El<F>], lev: usize,
+    j: usize, challs: &[&El<F>]) -> El<F>
 {
     let f = code.ring();
     let target = lev - challs.len();
@@ -598,8 +600,7 @@ fn fold_at<C: FoldableCode<R: RingStore<Type: Field>>>(code: &C, codeword: &[El<
         let (left, right) = vals.split_at(half);
         vals = left.iter().zip(right).enumerate().map(|(s, (ls, rs))| {
             let p = j + s*nt;
-            interpdeg1_cached(f, code.t(lv).nth(p).unwrap(), ls, rs, chall,
-                code.inv2t(lv).nth(p).unwrap())
+            interpdeg1_cached(f, &code.t(lv)[p], ls, rs, chall, &code.inv2t(lv)[p])
         }).collect();
     }
     vals.pop().unwrap()
@@ -629,8 +630,7 @@ mod tests {
             let whir = WhirPCS::<$sc>::new(field, vc, $k0, $c, $k, SEC, $soundness);
 
             let coeffs = gen_random(field, &mut rng, 1 << vc);
-            let mut evals = coeffs.iter().map(|el| field.clone_el(el)).collect_vec();
-            coeffs_to_evals_inplace(field, vc, &mut evals);
+            let evals = coeffs_to_evals(field, vc, &coeffs);
             let z = gen_random(field, &mut rng, vc);
             let y = evaluate_at_fromcoeff(field, vc, &z, &coeffs).pop().unwrap();
 
@@ -685,8 +685,7 @@ mod tests {
             let whir = WhirPCS::<$sc>::new(field, vc, $k0, $c, $k, SEC, $soundness);
 
             let coeffs = gen_random(field, &mut rng, 1 << vc);
-            let mut evals = coeffs.iter().map(|el| field.clone_el(el)).collect_vec();
-            coeffs_to_evals_inplace(field, vc, &mut evals);
+            let evals = coeffs_to_evals(field, vc, &coeffs);
             let wevals = gen_random(field, &mut rng, 1 << vc);
             let w = MultilinearBasisEvals::new(field, &wevals);
             let sigma = sum_over_hypercube_withscalars(field, wevals.iter(), evals.iter());

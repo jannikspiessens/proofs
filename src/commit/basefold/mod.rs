@@ -1,10 +1,8 @@
 use std::alloc::Global;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use itertools::{izip, Itertools};
-
 use tracing::instrument;
-use feanor_math::homomorphism::Homomorphism;
+
 use feanor_math::integer::IntegerRingStore;
 use feanor_math::ring::{RingStore, RingBase, El};
 use feanor_math::field::{Field, FieldStore};
@@ -16,27 +14,102 @@ use feanor_math::rings::multivariate::{
 };
 
 use crate::util::{Coeff, CoeffRing, ZZbig, expected_distinct, avg_merkle_multiproof_bits};
-use crate::util::fiatshamir::{Transcript, Root, root_of, ring_els_to_bytes};
+use crate::util::fiatshamir::{Transcript, Root, merkle_root, ring_els_to_bytes};
 use crate::codes::{
     LinearCode,
-    foldablecodes::{FoldableCode, RSFoldableCode}
+    foldablecodes::FoldableCode
 };
 use crate::multilinear::{
-    MultilinearBasis, MultilinearBasisIter, MultilinearWeight,
-    get_hypercube_coeffs, evals_to_coeffs_inplace, evaluate_at_fromevals,
-    sum_over_hypercube_withscalars, evalscalars_to_coeffscalars,
+    MultilinearBasis, MultilinearWeight,
+    get_hypercube_coeffs, coeffs_to_evals_inplace, evals_to_coeffs,
+    sum_over_hypercube_withscalars,
     combine_weights_partial,
     sumcheck::{
-        SumcheckBase, Sumcheck, ProductSumcheck,
-        sumcheck_sum, PolyEvals
+        SumcheckBase, Sumcheck,
+        sumcheck_sum, SumcheckMessage
     }
 };
-use crate::commit::{MultilinearPCS, WeightedMultilinearPCS, Proof, Commitment};
+use crate::commit::{
+    MultilinearPCS, WeightedMultilinearPCS, Proof, Commitment,
+    get_combination_challenge, combine_constraints
+};
+
+pub mod sumcheck;
+pub use sumcheck::*;
 
 
-// the codeword, which the prover keeps, and its root (see Root), which is the commitment that the
-// verifier holds and absorbs (the verifier reads the codeword only at the queried positions, which
-// Merkle paths will later prove against the root)
+/// Parameters of a BaseFold PCS (random foldable code): the message length `k0` (a power of two)
+/// of the base code, the inverse rate `c` and the number of verifier queries `vrep`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseFoldConfig {
+    pub k0: usize,
+    pub c: usize,
+    pub vrep: usize
+}
+
+impl BaseFoldConfig {
+    /// Computes the smallest query count `vrep` achieving total PCS soundness error at most
+    /// `2^-target_bits` for a foldable code with `varcount` variables, base message length `k0`,
+    /// inverse rate `c`, relative minimum distance `delta`, and field size `2^field_bits`, by
+    /// Lemma 7 / Theorem 4 of the BaseFold paper:
+    /// error `3d / (gamma * eps * |F|) + (1 - prox + d * gamma)^vrep <= 2^-target_bits`
+    /// with `prox < min(1 - sqrt(1 - delta) - 1.5 * eps, (delta + d * gamma) / 3)`.
+    pub fn for_soundness_from_distance(field_bits: f64, varcount: usize, k0: usize, c: usize,
+        delta: f64, target_bits: f64) -> Self
+    {
+        assert!(k0.is_power_of_two() && (1 << varcount) >= k0);
+        assert!(delta > 0.0 && delta < 1.0);
+        let d = (varcount - k0.ilog2() as usize) as f64;
+        if d == 0.0 {
+            return Self { k0, c, vrep: 1 };
+        }
+        let j0 = 1.0 - (1.0 - delta).sqrt();
+        // Maximize eps while keeping the additive Johnson bound above delta / 3
+        let eps = (j0 - delta / 3.0) / 1.5;
+        assert!(eps > 0.0, "delta too small for Johnson bound");
+        let target_err = 2.0_f64.powf(-target_bits);
+        let field_size = 2.0_f64.powf(field_bits);
+        let mut best_vrep: Option<usize> = None;
+        for shift in 2..=16 {
+            let field_err = target_err / (1u64 << shift) as f64;
+            let gamma = (3.0 * d) / (eps * field_size * field_err);
+            let prox = (j0 - 1.5 * eps).min((delta + d * gamma) / 3.0);
+            let base = 1.0 - prox + d * gamma;
+            if base <= 0.0 || base >= 1.0 {
+                continue;
+            }
+            let rem = target_err - field_err;
+            let vrep = (rem.ln() / base.ln()).ceil() as usize;
+            if best_vrep.is_none_or(|best| vrep < best) {
+                best_vrep = Some(vrep);
+            }
+        }
+        Self { k0, c, vrep: best_vrep.expect("no valid BaseFold query count for these parameters") }
+    }
+
+    /// The BaseFold parameters with the smallest opening, among `k0 <= 64`, for a total PCS error
+    /// of at most `2^-100` for a square matrix of size `2^logsize <= 2^12` (`varcount = 2 * logsize`),
+    /// by the PCS soundness of the BaseFold paper (Lemma 7, Thm 4) and Eq. 28 (Appendix C,
+    /// `lambda = 128`), where `|F| ≈ 2^127.3` and `d = 2 * logsize - log k0`:
+    /// - `2^9` (18 variables, `d = 12`): `Δ = 0.801`, `vrep = 224`, opening ≈ 593 kB;
+    /// - `2^10` (20 variables, `d = 14`): `Δ = 0.788`, `vrep = 228`, opening ≈ 803 kB;
+    /// - `2^11` (22 variables, `d = 16`): `Δ = 0.775`, `vrep = 233`, opening ≈ 1052 kB;
+    /// - `2^12` (24 variables, `d = 18`): `Δ = 0.762`, `vrep = 237`, opening ≈ 1336 kB.
+    ///
+    /// Smaller instances have a larger `Δ` and fewer folds, so they are at least as sound as `2^9`.
+    pub fn basefold_100bit(logsize: usize) -> Self {
+        let vrep = match logsize {
+            ..=9 => 224,
+            10 => 228,
+            11 => 233,
+            12 => 237,
+            _ => panic!("no BaseFold parameters for matrices of size 2^{logsize}")
+        };
+        Self { k0: 64, c: 8, vrep }
+    }
+}
+
+
 pub struct BaseFoldCommitment<R: RingStore>{
     // NOTE: when we implement Merkle Trees, this should only contain the root
     pub code_el: Vec<El<R>>,
@@ -47,20 +120,24 @@ impl<R: RingStore> BaseFoldCommitment<R>
     where R::Type: SerializableElementRing
 {
     pub fn new(ring: &R, code_el: Vec<El<R>>) -> Self {
-        let root = root_of(&ring_els_to_bytes(ring, &code_el));
+        let root = merkle_root(&ring_els_to_bytes(ring, &code_el));
         Self { code_el, root }
     }
 }
-impl<R: RingStore> Commitment for BaseFoldCommitment<R>{}
+impl<R: RingStore> Commitment for BaseFoldCommitment<R> {
+    fn root(&self) -> &Root {
+        &self.root
+    }
+}
 
 pub struct BaseFoldProof<R: RingStore<Type: Field>> {
     pub code_els: Vec<Vec<El<R>>>,
     // the roots of code_els, which the verifier absorbs instead of the codes
     pub code_roots: Vec<Root>,
-    pub sumcheck_els: Vec<PolyEvals<R, 1>>,
+    pub sumcheck_els: Vec<SumcheckMessage<R, 1>>,
+    // hypercube evaluations of the final polynomial p(., challvec) of length k0
     pub sumcheck_last: Vec<El<R>>
 }
-
 impl<R: RingStore<Type: Field>> BaseFoldProof<R> {
     pub fn clone(&self, ring: &R) -> Self {
         Self {
@@ -76,27 +153,30 @@ impl<R: RingStore<Type: Field>> BaseFoldProof<R> {
 impl<R: RingStore<Type: Field>> Proof for BaseFoldProof<R>{}
 
 
-// type alias
-pub type BSCF<T> = <<T as Sumcheck<2, 1>>::SCB as SumcheckBase<2>>::F;
-
-pub struct BaseFoldPCS<'a, C, SC>
-    where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>
+// The sumcheck-independent parameters and verifier of BaseFoldPCS, so that other provers
+// (such as BlindFoldPCS) can borrow them without depending on a plaintext sumcheck type SC
+pub struct BaseFoldParams<'a, F>
+    where F: RingStore<Type: Field>
 {
-    polyring: MultivariatePolyRingImpl<BSCF<SC>>,
-    code: C,
+    polyring: MultivariatePolyRingImpl<F>,
+    code: FoldableCode<'a, F>,
     ver_rep: Option<usize>,
     phantom: PhantomData<&'a ()>
 }
 
-impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
-    where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>
+impl<'a, F> BaseFoldParams<'a, F>
+    where F: RingStore<Type: Field>
 {
-    pub fn field(&self) -> &BSCF<SC> {
+    pub fn field(&self) -> &F {
         self.code.ring()
     }
 
-    pub fn code(&self) -> &C {
+    pub fn code(&self) -> &FoldableCode<'a, F> {
         &self.code
+    }
+
+    pub fn polyring(&self) -> &MultivariatePolyRingImpl<F> {
+        &self.polyring
     }
 
     // expected total number of bits spent on Merkle authentication paths across the whole
@@ -114,13 +194,14 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
         (0..d).map(|dind| avg_merkle_multiproof_bits(self.code.n(dind), ell)).sum()
     }
 
-    // estimates the proof size in bits. Sumcheck round polynomials (3 field elements each) and,
-    // if k0 > 1, the final base-case message (k0 field elements) are sent directly (no Merkle
-    // opening needed). The opened codeword values and their authentication paths are costed using
-    // the expected (deduplicated) query counts and per-round path lengths from avg_authpath_bits().
+    // estimates the proof size in bits. Sumcheck round polynomials (3 field elements each) and
+    // the final base-case message (k0 field elements, including k0 = 1) are sent directly (no
+    // Merkle opening needed). The opened codeword values and their authentication paths are costed
+    // using the expected (deduplicated) query counts and per-round path lengths from
+    // avg_authpath_bits().
     pub fn proofsize(&self) -> usize {
         let d = self.code.d();
-        let direct_els = 3*d + if self.code.k(0) > 1 { self.code.k(0) } else { 0 };
+        let direct_els = 3*d + self.code.k(0);
         let bits = ZZbig.abs_log2_ceil(&self.field().characteristic(ZZbig).unwrap()).unwrap();
         let ell = self.ver_rep.unwrap();
         let avg_opened_els: f64 = (0..d).map(|dind|
@@ -129,17 +210,57 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
     }
 }
 
-impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
-    where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>,
-          <BSCF<SC> as RingStore>::Type: FiniteRing
+impl<'a, F> BaseFoldParams<'a, F>
+    where F: RingStore<Type: Field + FiniteRing>
 {
-    // the ver_rep query positions into the top folded code, drawn after all messages of the
-    // prover. The verifier checks the folds at them, and the prover draws them as well (at the end
-    // of eval, where it would open them in its Merkle trees), so that both transcripts end in the
-    // same state
+    // ver_rep is Option so SpartanPIOP::new_extra can construct an unused plaintext PCS in
+    // BlindSpartanPIOP without committing or generating code tables
+    #[instrument(skip_all)]
+    pub fn new(field: &'a F, varcount: usize, k0: usize, c: usize, ver_rep: Option<usize>) -> Self
+        where F: Clone
+    {
+        assert!(k0.is_power_of_two() && (1 << varcount) >= k0);
+
+        let d = if ver_rep.is_some() {
+            Some(varcount - (k0.ilog2() as usize))
+        } else { None };
+        let code = FoldableCode::new(field, k0, c, d);
+
+        let polyring = MultivariatePolyRingImpl::new_with_mult_table(field.clone(),
+            varcount, 0, (0, 0), Global);
+        // NOTE: fake polyring to efficiently test large instances
+        // let polyring = MultivariatePolyRingImpl::new_with_mult_table(field.clone(),
+        //     varcount, 2*varcount as u16, (0, 0), Global);
+
+        Self {
+            polyring,
+            code,
+            ver_rep,
+            phantom: PhantomData::default()
+        }
+    }
+
+    pub fn from_config(field: &'a F, varcount: usize, cfg: BaseFoldConfig) -> Self
+        where F: Clone
+    {
+        Self::new(field, varcount, cfg.k0, cfg.c, Some(cfg.vrep))
+    }
+
+    // ver_rep query positions into the top folded code, drawn after all messages of the prover
     pub fn draw_queries(&self, fs: &Transcript) -> Vec<usize> {
         let n = self.code.n(self.code.d() - 1);
         (0..self.ver_rep.unwrap()).map(|_| fs.index_challenge(n)).collect()
+    }
+
+    pub fn get_combination_challenge(&self, n: usize, fs: &Transcript) -> Vec<El<F>> {
+        get_combination_challenge(self.field(), n, fs)
+    }
+
+    pub fn combine_constraints<'c>(&self,
+        constraints: Vec<(&'c dyn MultilinearWeight<F>, El<F>)>, fs: &Transcript)
+        -> (El<F>, Vec<(&'c dyn MultilinearWeight<F>, El<F>)>)
+    {
+        combine_constraints(self.field(), constraints, fs)
     }
 
     // the checks of an opening, given the combined claim sum and weights (combine_constraints),
@@ -149,16 +270,16 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
     // transcript, so that verifiers with another transcript (e.g. over ciphertexts) can reuse it.
     // The proof of the constraints does not need the opening of com to poly (open), which the
     // verifier of a PCS does not know
-    pub fn weighted_check(&self, com: &BaseFoldCommitment<BSCF<SC>>, sum: El<BSCF<SC>>,
-        weights: &[(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)],
-        proof: &BaseFoldProof<BSCF<SC>>, challvec: &[El<BSCF<SC>>], queries: Vec<usize>) -> bool
+    pub fn weighted_check(&self, com: &BaseFoldCommitment<F>, sum: El<F>,
+        weights: &[(&dyn MultilinearWeight<F>, El<F>)],
+        proof: &BaseFoldProof<F>, challvec: &[El<F>], queries: Vec<usize>) -> bool
     {
         let d = self.code.d();
         let f = self.field();
 
         if proof.code_els.len() != d || proof.code_roots.len() != d || proof.sumcheck_els.len() != d ||
             challvec.len() != d || queries.len() != self.ver_rep.unwrap() ||
-            (proof.sumcheck_last.len() > 0) == (self.code.k(0) == 1) || weights.is_empty() {
+            proof.sumcheck_last.len() != self.code.k(0) || weights.is_empty() {
             return false;
         }
 
@@ -176,11 +297,11 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
         let mut topcode = &com.code_el;
         proof.code_els.iter().zip(challvec.iter()).enumerate().all(|(i, (code, chall))| {
             let dind = d - 1 - i;
-            let t = self.code.t(dind).collect_vec();
-            let inv2t = self.code.inv2t(dind).collect_vec();
+            let t = self.code.t(dind);
+            let inv2t = self.code.inv2t(dind);
             let mut rescode = (0..self.ver_rep.unwrap()).all(|j| {
-                let interp = interpdeg1_cached(f, t[mu[j]],
-                    &topcode[mu[j]], &topcode[mu[j] + self.code.n(dind)], chall, inv2t[mu[j]]);
+                let interp = interpdeg1_cached(f, &t[mu[j]],
+                    &topcode[mu[j]], &topcode[mu[j] + self.code.n(dind)], chall, &inv2t[mu[j]]);
                 f.eq_el(&interp, &code[mu[j]])
             });
             if dind > 0 {
@@ -195,38 +316,21 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
         }) && ({
             let challvec = challvec.iter().rev().map(|el| f.clone_el(el)).collect_vec();
             // W(b, challvec) for the k(0) remaining b
-            let mut wevals = combine_weights_partial(f, weights, &challvec);
+            let wevals = combine_weights_partial(f, weights, &challvec);
+            // sumcheck_last holds hypercube evaluations (length k0, including k0 = 1), so both the
+            // sumcheck check and the base code check avoid any field division
+            let eval = sum_over_hypercube_withscalars(f, wevals.iter(), proof.sumcheck_last.iter());
+            let last_coeffs = evals_to_coeffs(f, self.code.log_k0(), &proof.sumcheck_last);
+            let encm = self.code.encode(&last_coeffs);
 
-            if self.code.k(0) == 1 {
-                // TODO: avoid div by zero
-                let tmpenc = self.code.encode(&[f.div(&tmp, &wevals[0])]);
-                (0..self.code.c()).all(|i| f.eq_el(
-                    &tmpenc[i],
-                    &proof.code_els[d - 1][i]
-                ))
-            } else {
-                let encm = self.code.encode(&proof.sumcheck_last);
-                let kappa = self.code.k(0).ilog2() as usize;
-                evalscalars_to_coeffscalars(f, kappa, &mut wevals);
-                let eval = sum_over_hypercube_withscalars(f,
-                    wevals.iter(), proof.sumcheck_last.iter());
-
-                (0..self.code.n(0)).all(|i| {
-                    f.eq_el(&encm[i], &proof.code_els[d - 1][i])
-                })
-                &&
-                f.eq_el(&tmp, &eval)
-            }
+            (0..self.code.n(0)).all(|i| f.eq_el(&encm[i], &proof.code_els[d - 1][i]))
+                && f.eq_el(&tmp, &eval)
         })
     }
 
-    // absorbs the statement of an opening, i.e. the commitment and the claimed sums of the
-    // constraints, before its first challenge. The weights are not absorbed: they are fixed by the
-    // protocol of the caller (e.g. the point z of an evaluation, which it draws from the same
-    // transcript or absorbs itself)
-    fn absorb_statement<'c>(&self, com: &BaseFoldCommitment<BSCF<SC>>,
-        sigmas: impl IntoIterator<Item = &'c El<BSCF<SC>>>, fs: &Transcript)
-        where El<BSCF<SC>>: 'c, <BSCF<SC> as RingStore>::Type: SerializableElementRing
+    fn absorb_statement<'c>(&self, com: &BaseFoldCommitment<F>,
+        sigmas: impl IntoIterator<Item = &'c El<F>>, fs: &Transcript)
+        where El<F>: 'c, <F as RingStore>::Type: SerializableElementRing
     {
         fs.absorb(&com.root);
         fs.absorb(&ring_els_to_bytes(self.field(), sigmas));
@@ -234,39 +338,76 @@ impl<'a, C, SC> BaseFoldPCS<'a, C, SC>
 }
 
 
-impl<'a, F, SC> BaseFoldPCS<'a, RSFoldableCode<'a, F>, SC>
+pub struct BaseFoldPCS<'a, SC>
+    where SC: BaseFoldSumcheck<'a>
+{
+    params: BaseFoldParams<'a, BSCF<SC>>,
+    phantom: PhantomData<SC>
+}
+
+impl<'a, SC> BaseFoldPCS<'a, SC>
+    where SC: BaseFoldSumcheck<'a>
+{
+    pub fn params(&self) -> &BaseFoldParams<'a, BSCF<SC>> {
+        &self.params
+    }
+
+    pub fn field(&self) -> &BSCF<SC> {
+        self.params.field()
+    }
+
+    pub fn code(&self) -> &FoldableCode<'a, BSCF<SC>> {
+        self.params.code()
+    }
+
+    pub fn avg_authpath_bits(&self) -> f64 {
+        self.params.avg_authpath_bits()
+    }
+
+    pub fn proofsize(&self) -> usize {
+        self.params.proofsize()
+    }
+}
+
+impl<'a, SC> BaseFoldPCS<'a, SC>
+    where SC: BaseFoldSumcheck<'a>,
+          <BSCF<SC> as RingStore>::Type: FiniteRing
+{
+    pub fn draw_queries(&self, fs: &Transcript) -> Vec<usize> {
+        self.params.draw_queries(fs)
+    }
+
+    pub fn weighted_check(&self, com: &BaseFoldCommitment<BSCF<SC>>, sum: El<BSCF<SC>>,
+        weights: &[(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)],
+        proof: &BaseFoldProof<BSCF<SC>>, challvec: &[El<BSCF<SC>>], queries: Vec<usize>) -> bool
+    {
+        self.params.weighted_check(com, sum, weights, proof, challvec, queries)
+    }
+}
+
+
+impl<'a, F, SC> BaseFoldPCS<'a, SC>
     where F: RingStore<Type: Field + FiniteRing> + Clone, SC: BaseFoldSumcheck<'a>,
           <SC as Sumcheck<2,1>>::SCB: SumcheckBase<2, F = F>
 {
+    // ver_rep is Option so SpartanPIOP::new_extra can construct an unused plaintext PCS in
+    // BlindSpartanPIOP without committing or generating code tables
     #[instrument(skip_all)]
     pub fn new(field: &'a F, varcount: usize, k0: usize, c: usize, ver_rep: Option<usize>) -> Self
     {
-        assert!(k0.is_power_of_two());
-        assert!((1 << varcount) >= k0);
-
-        let d = if ver_rep.is_some() {
-            Some(varcount - (k0.ilog2() as usize))
-        } else { None };
-        let code = RSFoldableCode::new(field, k0, c, d);
-        
-        let polyring = MultivariatePolyRingImpl::new_with_mult_table(field.clone(),
-            varcount, 0, (0, 0), Global);
-        // NOTE: fake polyring to efficiently test large instances
-        // let polyring = MultivariatePolyRingImpl::new_with_mult_table(field.clone(),
-        //     varcount, 2*varcount as u16, (0, 0), Global);
-
         Self {
-            polyring, 
-            code,
-            ver_rep,
+            params: BaseFoldParams::new(field, varcount, k0, c, ver_rep),
             phantom: PhantomData::default()
         }
     }
 
+    pub fn from_config(field: &'a F, varcount: usize, cfg: BaseFoldConfig) -> Self {
+        Self::new(field, varcount, cfg.k0, cfg.c, Some(cfg.vrep))
+    }
 }
 
-impl<'a, 'b, C, SC> MultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
-    where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>,
+impl<'a, 'b, SC> MultilinearPCS<'b> for BaseFoldPCS<'a, SC>
+    where SC: BaseFoldSumcheck<'a>,
           BSCF<SC>: Clone, <BSCF<SC> as RingStore>::Type: FiniteRing, 'b: 'a
 {
     type Poly = MultivariatePolyRingImpl<BSCF<SC>>;
@@ -274,13 +415,17 @@ impl<'a, 'b, C, SC> MultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
     type P = BaseFoldProof<BSCF<SC>>;
 
     fn polyring(&self) -> &Self::Poly {
-        &self.polyring
+        self.params.polyring()
+    }
+
+    fn proofsize(&self) -> usize {
+        self.params.proofsize()
     }
 
     fn commit(&self, poly: &[Coeff<Self::Poly>]) -> Self::C
         where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
-        BaseFoldCommitment::new(self.field(), self.code.encode(poly))
+        BaseFoldCommitment::new(self.field(), self.code().encode(poly))
     }
     
     fn open(&self, _com: &Self::C, _poly: &[Coeff<Self::Poly>]) -> bool {
@@ -292,58 +437,56 @@ impl<'a, 'b, C, SC> MultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
         y: Coeff<Self::Poly>, poly: &El<Self::Poly>, fs: &Transcript) -> Self::P
         where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
-        let d = self.code.d();
-        let vc = self.polyring().indeterminate_count();
+        let code = self.code();
+        let polyring = self.polyring();
+        let d = code.d();
+        let vc = polyring.indeterminate_count();
         assert!(z.len() == vc);
         let f = self.field();
 
         let otherpoints = [2];
 
         // the messages are absorbed in the order of weighted_eval
-        self.absorb_statement(com, [&y], fs);
+        self.params.absorb_statement(com, [&y], fs);
 
-        let mut polys: Vec<PolyEvals<BSCF<SC>,1>> = Vec::with_capacity(d);
-        let eq = MultilinearBasis::new(f, &z).polynomial(&self.polyring);
-        let mut wpoly = self.polyring.clone_el(poly);
-        let mut scpoly = self.polyring.mul_ref_fst(poly, eq);
-        let mut hunivar = sumcheck_sum(&self.polyring, &scpoly, vc - 1, otherpoints);
+        let mut polys: Vec<SumcheckMessage<BSCF<SC>,1>> = Vec::with_capacity(d);
+        let eq = MultilinearBasis::new(f, &z).polynomial(polyring);
+        let mut wpoly = polyring.clone_el(poly);
+        let mut scpoly = polyring.mul_ref_fst(poly, eq);
+        let mut hunivar = sumcheck_sum(polyring, &scpoly, vc - 1, otherpoints);
         fs.absorb(&ring_els_to_bytes(f, hunivar.values()));
         polys.push(hunivar);
 
         let mut proofcodes: Vec<Vec<El<BSCF<SC>>>> = Vec::with_capacity(d);
         let mut coderoots: Vec<Root> = Vec::with_capacity(d);
         let mut topcode = &com.code_el;
-
-        let mut last: Vec<El<BSCF<SC>>> = Vec::with_capacity(
-            if self.code.k(0) == 1 {0} else {self.code.k(0)});
         
         for dind in (0..d).rev() {
             let chall = fs.challenge(f);
             let curfreevc = vc - (d - dind);
-            let challconst = self.polyring.create_term(self.coeffring().clone_el(&chall),
-                self.polyring.create_monomial((0..vc).map(|_| 0)));
-            wpoly = self.polyring().specialize(&wpoly, curfreevc, &challconst);
+            let challconst = polyring.create_term(self.coeffring().clone_el(&chall),
+                polyring.create_monomial((0..vc).map(|_| 0)));
+            wpoly = polyring.specialize(&wpoly, curfreevc, &challconst);
 
             proofcodes.push(
-                self.code.t(dind).zip(self.code.inv2t(dind)).enumerate().map(|(i, (ti, ci))| {
-                    interpdeg1_cached(f, ti, &topcode[i], &topcode[i + self.code.n(dind)], &chall, ci)
+                code.t(dind).iter().zip(code.inv2t(dind).iter()).enumerate().map(|(i, (ti, ci))| {
+                    interpdeg1_cached(f, ti, &topcode[i], &topcode[i + code.n(dind)], &chall, ci)
                 }).collect()
             );
             topcode = &proofcodes[d - 1 - dind];
             coderoots.push(fs.absorb_oracle(&ring_els_to_bytes(f, topcode)));
 
             if dind != 0 {
-                scpoly = self.polyring().specialize(&scpoly, curfreevc, &challconst);
-                hunivar = sumcheck_sum(&self.polyring, &scpoly, curfreevc - 1, otherpoints);
+                scpoly = polyring.specialize(&scpoly, curfreevc, &challconst);
+                hunivar = sumcheck_sum(polyring, &scpoly, curfreevc - 1, otherpoints);
                 fs.absorb(&ring_els_to_bytes(f, hunivar.values()));
                 polys.push(hunivar);
             }
         }
     
-        assert!(self.code.k(0).ilog2() as usize == vc - d);
-        if self.code.k(0) > 1 {
-            last = get_hypercube_coeffs(&self.polyring, &wpoly, self.code.k(0).ilog2() as usize);
-        }
+        assert!(code.log_k0() == vc - d);
+        let mut last = get_hypercube_coeffs(polyring, &wpoly, code.log_k0());
+        coeffs_to_evals_inplace(f, code.log_k0(), &mut last);
         fs.absorb(&ring_els_to_bytes(f, last.iter()));
 
         BaseFoldProof {
@@ -372,13 +515,10 @@ impl<'a, 'b, C, SC> MultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
     }
 }
 
-impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
-    where SC: BaseFoldSumcheck<'a>, C: FoldableCode<R = BSCF<SC>>,
+impl<'a, 'b, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, SC>
+    where SC: BaseFoldSumcheck<'a>,
           BSCF<SC>: Clone, <BSCF<SC> as RingStore>::Type: FiniteRing, 'b: 'a
 {
-    // replays the transcript of weighted_eval (the statement, the round polynomials with their
-    // challenges and the roots of the folded codes, the final message and the queries), and then
-    // runs the checks of weighted_check
     #[instrument(skip_all)]
     fn weighted_verify(&self, com: &Self::C,
         constraints: Vec<(&dyn MultilinearWeight<BSCF<SC>>, Coeff<Self::Poly>)>,
@@ -392,7 +532,7 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
             return false;
         }
 
-        self.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
+        self.params.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
         let (sum, weights) = self.combine_constraints(constraints, fs);
 
         // the rounds as the prover sent them: the round polynomial, the challenge (sampled in order
@@ -420,17 +560,18 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
         where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing
     {
         let polyeval = polyeval.expect("BaseFoldPCS::eval needs the hypercube evaluations");
-        let vc = self.polyring.indeterminate_count();
+        let code = self.code();
+        let vc = self.polyring().indeterminate_count();
         assert!(polyeval.len() == 1 << vc);
         assert!(!constraints.is_empty() && constraints.iter().all(|(w, _)| w.varcount() == vc));
-        let d = self.code.d();
+        let d = code.d();
         let f = self.field();
 
         // every message is absorbed where it is sent, in the order weighted_verify absorbs it
-        self.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
+        self.params.absorb_statement(com, constraints.iter().map(|(_, sigma)| sigma), fs);
         let (sum, weights) = self.combine_constraints(constraints, fs);
 
-        let mut polys: Vec<PolyEvals<BSCF<SC>,1>> = Vec::with_capacity(d);
+        let mut polys: Vec<SumcheckMessage<BSCF<SC>,1>> = Vec::with_capacity(d);
 
         let wsc = WeightedSumcheck::<SC>::new(f, polyeval, &weights);
         let mut hunivar = wsc.compute_round(&[], Some(sum));
@@ -441,17 +582,14 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
         let mut coderoots: Vec<Root> = Vec::with_capacity(d);
         let mut topcode = &com.code_el;
 
-        let mut last: Vec<El<BSCF<SC>>> = Vec::with_capacity(
-            if self.code.k(0) == 1 {0} else {self.code.k(0)});
-
         let mut challvec: Vec<El<BSCF<SC>>> = Vec::with_capacity(d - 1);
         
         for dind in (0..d).rev() {
             let chall = fs.challenge(f);
 
             proofcodes.push({
-                let (l, r) = topcode.split_at(self.code.n(dind));
-                izip!(self.code.t(dind), self.code.inv2t(dind), l, r).map(|(ti, ci, li, ri)|
+                let (l, r) = topcode.split_at(code.n(dind));
+                izip!(code.t(dind), code.inv2t(dind), l, r).map(|(ti, ci, li, ri)|
                     interpdeg1_cached(f, ti, li, ri, &chall, ci)
                 ).collect()
             });
@@ -467,19 +605,12 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
             }
         }
     
-        assert!(self.code.k(0).ilog2() as usize == vc - d);
-        if self.code.k(0) > 1 {
-            last = {
-                let [mut tmp, _] = wsc.fold_last(&challvec);
-                evals_to_coeffs_inplace(&f, vc - d, &mut tmp);
-                tmp
-            }
-        }
+        assert!(code.log_k0() == vc - d);
+        let [last, _] = wsc.fold_last(&challvec);
         fs.absorb(&ring_els_to_bytes(f, last.iter()));
 
-        // the queries of the verifier, at which the prover would open its oracles (with Merkle
-        // paths, which are not simulated). Drawing them keeps the transcript of the prover in the
-        // state of the verifier's, for anything that follows this opening in a larger protocol
+        // NOTE: drawn here simply to keep same FS state with verifier, in case there are subsequent
+        // samples from FS
         self.draw_queries(fs);
 
         BaseFoldProof {
@@ -488,319 +619,6 @@ impl<'a, 'b, C, SC> WeightedMultilinearPCS<'b> for BaseFoldPCS<'a, C, SC>
             sumcheck_els: polys,
             sumcheck_last: last
         }
-    }
-}
-
-
-pub trait BaseFoldSumcheck<'a>: Sumcheck<2, 1>
-{
-    fn new(field: &'a BSCF<Self>, evalsref: &'a [El<BSCF<Self>>], z: Vec<El<BSCF<Self>>>) -> Self;
-
-    fn compute_round_bsc(&self, challs: &[El<BSCF<Self>>], sum: Option<El<BSCF<Self>>>)
-        -> PolyEvals<BSCF<Self>,1>;
-
-    // p(., challs) after the rounds that drew challs. Where the workspace holds p(., challs[1..]),
-    // this folds it once with challs[0] instead of passing over all evaluations of p
-    fn fold_last(&self, challs: &[El<BSCF<Self>>]) -> Vec<El<BSCF<Self>>>;
-}
-
-
-// the prover of the sumcheck sum_x p(x) W(x) of a PCS, for W = sum_j c_j w_j: the double-efficient
-// BaseFold sumcheck SC if W = eq_z, which factorises variable by variable, and otherwise the
-// product sumcheck over the table of W
-pub enum WeightedSumcheck<'a, SC: BaseFoldSumcheck<'a>> {
-    Eq { sc: SC, z: Vec<El<BSCF<SC>>> },
-    Table(ProductSumcheck<'a, BSCF<SC>>)
-}
-
-impl<'a, SC: BaseFoldSumcheck<'a>> WeightedSumcheck<'a, SC> {
-
-    // the prover for the evaluations of p and the weights w_j with their coefficients c_j
-    #[instrument(skip_all)]
-    pub fn new(field: &'a BSCF<SC>, evals: &'a [El<BSCF<SC>>],
-        weights: &[(&dyn MultilinearWeight<BSCF<SC>>, El<BSCF<SC>>)]) -> Self
-    {
-        if let [(w, c)] = weights && field.is_one(c) && let Some(z) = w.as_eq() {
-            let z = z.iter().map(|el| field.clone_el(el)).collect_vec();
-            let sc = SC::new(field, evals, z.iter().map(|el| field.clone_el(el)).collect());
-            return Self::Eq { sc, z };
-        }
-        let (first, rest) = weights.split_first().expect("no weights to combine");
-        let mut table = first.0.evals(&first.1);
-        rest.iter().for_each(|(w, c)| table.iter_mut().zip(w.evals(c)).for_each(|(ti, wi)|
-            field.add_assign(ti, wi)));
-        Self::Table(ProductSumcheck::new(field, evals, table))
-    }
-
-    pub fn compute_round(&self, challs: &[El<BSCF<SC>>], sum: Option<El<BSCF<SC>>>)
-        -> PolyEvals<BSCF<SC>, 1>
-    {
-        match self {
-            Self::Eq { sc, .. } => sc.compute_round_bsc(challs, sum),
-            Self::Table(psc) => psc.compute_round(challs, sum)
-        }
-    }
-
-    // p(., challs) and W(., challs) after challs.len() rounds
-    pub fn fold_last(&self, challs: &[El<BSCF<SC>>]) -> [Vec<El<BSCF<SC>>>; 2] {
-        match self {
-            Self::Eq { sc, z } => [sc.fold_last(challs),
-                MultilinearBasis::new(sc.get_base().field(), z).evaluate_partial(challs)],
-            Self::Table(psc) => psc.fold_last(challs)
-        }
-    }
-}
-
-
-// The eq_z scalars of the BaseFold sumcheck sum_x p(x) * eq_z(x). Independent of how (or whether)
-// the evaluations of p are stored, so that other provers of this sumcheck (e.g. on encrypted p)
-// can reuse it.
-pub struct BaseFoldSumcheckBase<'a, R>
-    where R: RingStore
-{
-    field: &'a R,
-    z: Vec<El<R>>
-}
-
-impl<'a, F> BaseFoldSumcheckBase<'a, F>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    pub fn new(field: &'a F, z: Vec<El<F>>) -> Self {
-        Self { field, z }
-    }
-
-    pub fn z(&self) -> &[El<F>] {
-        &self.z
-    }
-}
-
-impl<'a, F> SumcheckBase<2> for BaseFoldSumcheckBase<'a, F>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    type F = F;
-
-    fn field(&self) -> &F {
-        self.field
-    }
-
-    fn varcount(&self) -> usize {
-        self.z.len()
-    }
-
-    fn get_challenge(&self) -> El<F> {
-        // the challenges are drawn by the PCS, so not needed
-        unimplemented!()
-    }
-
-    // the PCS absorbs the messages, as it draws the challenges
-    fn absorb(&self, _data: &[u8]) {}
-
-    fn get_other_eval_points(&self) -> [i32; 1] {
-        [-1]
-    }
-
-    // eq_z, whose scalars are streamed without a table (MultilinearBasis::scalar_pairs), as the
-    // double-efficient prover needs
-    fn get_weight(&self) -> Option<Box<dyn MultilinearWeight<F> + '_>> {
-        Some(Box::new(MultilinearBasis::new(self.field, &self.z)))
-    }
-}
-
-
-pub struct BaseFoldSumcheckBasic<'a, R, const TE: bool>
-    where R: RingStore
-{
-    scalars: BaseFoldSumcheckBase<'a, R>,
-    evalsref: &'a [El<R>],
-    ws: RefCell<Vec<El<R>>>,
-}
-
-impl<'a, F, const TE: bool> BaseFoldSumcheck<'a> for BaseFoldSumcheckBasic<'a, F, TE>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    #[instrument(skip_all)]
-    fn new(field: &'a F, evalsref: &'a [El<F>], z: Vec<El<F>>) -> Self
-    {
-        assert!(1 << z.len() == evalsref.len());
-        Self {
-            scalars: BaseFoldSumcheckBase::new(field, z),
-            evalsref,
-            ws: RefCell::default(),
-        }
-    }
-
-    #[instrument(skip_all)]
-    fn compute_round_bsc(&self, challs: &[El<F>], sum: Option<El<F>>) -> PolyEvals<F,1> {
-        self.compute_round(challs, sum)
-    }
-
-    // the workspace is folded from the second round on, and not at all without TE
-    fn fold_last(&self, challs: &[El<F>]) -> Vec<El<F>> {
-        let field = self.scalars.field();
-        let vc = self.scalars.varcount();
-        let k = challs.len();
-        if TE && k >= 2 {
-            evaluate_at_fromevals(field, vc - k + 1, &challs[..1], &self.ws.borrow())
-        } else {
-            evaluate_at_fromevals(field, vc, challs, self.evalsref)
-        }
-    }
-}
-
-
-impl<'a, F, const TE: bool> Sumcheck<2, 1> for BaseFoldSumcheckBasic<'a, F, TE>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    type SCB = BaseFoldSumcheckBase<'a, F>;
-
-    fn TE() -> bool { TE }
-
-    fn get_base(&self) -> &Self::SCB {
-        &self.scalars
-    }
-
-    fn get_reference(&self) -> [&[El<F>]; 1] {
-        [self.evalsref]
-    }
-
-    fn get_workspace(&self) -> [&RefCell<Vec<El<F>>>; 1] {
-        [&self.ws]
-    }
-
-    fn compute_term(ring: &F, at: [&El<F>; 1], scalar: &El<F>) -> El<F> {
-        ring.mul_ref(scalar, &at[0])
-    }
-}
-
-
-pub struct BaseFoldSumcheckDoubleEfficient<'a, R>
-    where R: RingStore
-{
-    bscb: BaseFoldSumcheckBasic<'a, R, true>,
-    m: usize,
-}
-
-impl<'a, F> BaseFoldSumcheck<'a> for BaseFoldSumcheckDoubleEfficient<'a, F>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    #[instrument(skip_all)]
-    fn new(field: &'a F, evalsref: &'a [El<F>], z: Vec<El<F>>) -> Self
-    {
-        let zclone = z.iter().map(|el| field.clone_el(el)).collect_vec();
-        let bscb = BaseFoldSumcheckBasic::<'a, F, true>::new(field, evalsref, zclone);
-        let vc = z.len();
-        let m = vc.div_ceil(2);
-        {
-            let mut ws = bscb.ws.borrow_mut();
-            ws.shrink_to(1 << m); // NOTE: basic basefoldsumcheck reserves too much
-            let vcminm = vc - m;
-
-            // TODO: refactor this as partial evaluation but msb->lsb
-            let eq = MultilinearBasisIter::new(field, &z[..vcminm]);
-            bscb.get_reference()[0].chunks_exact(1 << vcminm).for_each(|chunki| ws.push(
-                chunki.iter().zip(eq.clone()).fold(field.zero(), |acc, (evalj, eqj)|
-                    field.add(acc, field.mul_ref(&evalj, &eqj)))
-            ));
-        }
-        Self { bscb, m }
-    }
-
-    #[instrument(skip_all)]
-    fn compute_round_bsc(&self, challs: &[El<F>], sum: Option<El<F>>) -> PolyEvals<F,1> {
-        let i = challs.len();
-        let field = self.bscb.scalars.field();
-        let vc = self.bscb.scalars.varcount();
-        let z = self.bscb.scalars.z();
-
-        if i >= self.m {
-            if i == self.m {
-                let mut ws = self.bscb.ws.borrow_mut();
-                *ws = evaluate_at_fromevals(field, vc, &challs[1..], self.bscb.get_reference()[0]);
-            }
-            return self.compute_round(challs, sum)
-        }
-
-        let mut hzero = field.zero();
-        let mut hone = field.zero();
-        let otherpoint = self.get_base().get_other_eval_points()[0];
-        let other = field.int_hom().map(otherpoint);
-        let mut hother = field.zero();
-
-        let eq1 = MultilinearBasisIter::new(field, &z[(vc - self.m)..(vc - i - 1)]);
-        let eq2 = MultilinearBasisIter::new(field, challs);
-
-        self.bscb.ws.borrow().chunks_exact(1<<(self.m-i)).zip(eq2).for_each(|(wschunkj, eqj)| {
-
-            let (wsz, wso) = wschunkj.split_at(1 << (self.m - i - 1));
-
-            let mut tmpz = field.zero();
-            let mut tmpo = field.zero();
-            let mut tmpother = field.zero();
-
-            izip!(wsz, wso, eq1.clone()).for_each(|(wszk, wsok, eqk)| {
-                field.add_assign(&mut tmpz, field.mul_ref(&wszk, &eqk));
-                
-                if sum.is_none() {
-                    field.add_assign(&mut tmpo, field.mul_ref(&wsok, &eqk));
-                }
-
-                field.add_assign(&mut tmpother, field.mul_ref_fst(&eqk, PolyEvals::new(
-                        [field.clone_el(&wszk), field.clone_el(&wsok)], [], []
-                    ).degone_at(field, otherpoint)))
-            });
-
-            field.add_assign(&mut hzero, field.mul_ref(&tmpz, &eqj));
-            if sum.is_none() { field.add_assign(&mut hone, field.mul_ref(&tmpo, &eqj)) };
-            field.add_assign(&mut hother, field.mul_ref(&tmpother, &eqj));
-        });
-
-        let scalar = MultilinearBasis::new(field, &z[(vc - i)..]).evaluate(challs);
-        field.mul_assign(&mut hzero,
-            field.mul_ref_fst(&scalar, field.sub_ref_snd(field.one(), &z[vc - i - 1])));
-        if sum.is_none() {
-            field.mul_assign(&mut hone, field.mul_ref(&scalar, &z[vc - i - 1]));
-        }
-        field.mul_assign(&mut hother, field.mul_ref_fst(&scalar,
-            MultilinearBasis::new(field, &z[(vc - i - 1)..(vc - i)]).evaluate(&[other])));
-
-        hone = if let Some(sum) = sum { field.sub_ref_snd(sum, &hzero) } else { hone };
-        PolyEvals::new([hzero, hone], [otherpoint], [hother])
-    }
-
-    // from round m on, the workspace holds p(., challs[1..]) as in the time-efficient prover, and
-    // before it the table M of the first pass
-    fn fold_last(&self, challs: &[El<F>]) -> Vec<El<F>> {
-        if challs.len() > self.m {
-            self.bscb.fold_last(challs)
-        } else {
-            let field = self.bscb.scalars.field();
-            evaluate_at_fromevals(field, self.bscb.scalars.varcount(), challs, self.bscb.evalsref)
-        }
-    }
-}
-
-impl<'a, F> Sumcheck<2, 1> for BaseFoldSumcheckDoubleEfficient<'a, F>
-    where F: RingStore<Type: Field + FiniteRing>
-{
-    type SCB = BaseFoldSumcheckBase<'a, F>;
-
-    fn TE() -> bool { true }
-
-    fn get_base(&self) -> &Self::SCB {
-        self.bscb.get_base()
-    }
-
-    fn get_reference(&self) -> [&[El<F>]; 1] {
-        // should not be called
-        unimplemented!()
-    }
-
-    fn get_workspace(&self) -> [&RefCell<Vec<El<F>>>; 1] {
-        self.bscb.get_workspace()
-    }
-
-    fn compute_term(ring: &F, at: [&El<F>; 1], scalar: &El<F>) -> El<F> {
-        BaseFoldSumcheckBasic::<'a, F, true>::compute_term(ring, at, scalar)
     }
 }
 
@@ -838,7 +656,7 @@ mod tests {
 
     use crate::util::gen_random;
     use crate::multilinear::{from_hypercube_coeffs, sum_over_hypercube,
-        evaluate_at_fromcoeff, coeffs_to_evals_inplace, MultilinearBasisEvals};
+        evaluate_at_fromcoeff, coeffs_to_evals, MultilinearBasisEvals};
 
     const VREP: Option<usize> = Some(100);
     type FieldImpl = AsField<Zn>;
@@ -854,7 +672,7 @@ mod tests {
         let N = 7;
         let k0 = 1;
         let c = 2;
-        let bf = BaseFoldPCS::<_, BaseFoldSumcheckBasic<_, false>>::new(&field, N, k0, c, VREP);
+        let bf = BaseFoldPCS::<BaseFoldSumcheckBasic<_, false>>::new(&field, N, k0, c, VREP);
         let vc = bf.polyring().indeterminate_count();
 
         let randomcoeffs = gen_random(&field, &mut rng, 1 << vc);
@@ -864,9 +682,9 @@ mod tests {
 
         let chall = field.random_element(rand::random::<u64>);
 
-        let d = bf.code.d();
-        let foldedcode = bf.code.t(d-1).enumerate().map(|(i, ti)| {
-            interpdeg1(&field, ti, &topcode[i], &topcode[i + bf.code.n(d-1)], &chall)
+        let d = bf.code().d();
+        let foldedcode = bf.code().t(d-1).iter().enumerate().map(|(i, ti)| {
+            interpdeg1(&field, ti, &topcode[i], &topcode[i + bf.code().n(d-1)], &chall)
         }).collect_vec();
 
         let challconst = bf.polyring().create_term(field.clone_el(&chall),
@@ -874,13 +692,13 @@ mod tests {
         let foldedevals = get_hypercube_coeffs(bf.polyring(),
             &bf.polyring().specialize(&poly, vc - 1, &challconst), vc - 1);
     
-        assert!(foldedcode.len() == bf.code.n(d-1));
-        assert!(foldedevals.len() == bf.code.k(d-1));
+        assert!(foldedcode.len() == bf.code().n(d-1));
+        assert!(foldedevals.len() == bf.code().k(d-1));
 
-        let foldedcode2 = bf.code.encode(&foldedevals);
-        assert!(foldedcode2.len() == bf.code.n(d-1));
+        let foldedcode2 = bf.code().encode(&foldedevals);
+        assert!(foldedcode2.len() == bf.code().n(d-1));
 
-        assert!((0..bf.code.n(d-1)).all(|i| field.eq_el(&foldedcode[i], &foldedcode2[i])));
+        assert!((0..bf.code().n(d-1)).all(|i| field.eq_el(&foldedcode[i], &foldedcode2[i])));
     }
 
     #[test]
@@ -894,7 +712,7 @@ mod tests {
         let N = 5;
         let k0 = 2;
         let c = 2;
-        let bf = BaseFoldPCS::<_, BaseFoldSumcheckBasic<_, false>>::new(&field, N, k0, c, VREP);
+        let bf = BaseFoldPCS::<BaseFoldSumcheckBasic<_, false>>::new(&field, N, k0, c, VREP);
 
         let randomcoeffs = gen_random(&field, &mut rng, 1 << N);
         let poly = from_hypercube_coeffs(bf.polyring(), &randomcoeffs);
@@ -938,8 +756,7 @@ mod tests {
 
         assert_el_eq!(field, &field.add(hd.at(&field, 0), hd.at(&field, 1)), &sum);
 
-        let mut randomevals = randomcoeffs.iter().map(|el| field.clone_el(el)).collect_vec();
-        coeffs_to_evals_inplace(&field, N, &mut randomevals);
+        let randomevals = coeffs_to_evals(&field, N, &randomcoeffs);
         let bsc = BaseFoldSumcheckBasic::<_, false>::new(&field, &randomevals, zvec);
         let mut hdfast = bsc.compute_round(&[], Some(sum));
         // let mut hdfast = bsc.compute_round(&[], None);
@@ -978,7 +795,7 @@ mod tests {
         let k0 = 2;
         let c = 2;
 
-        let bf = BaseFoldPCS::<_,
+        let bf = BaseFoldPCS::<
             // BaseFoldSumcheckBasic<_, true>
             // BaseFoldSumcheckBasic<_, false>
             BaseFoldSumcheckDoubleEfficient<_> // wow, this is almost twice as fast :)
@@ -990,8 +807,7 @@ mod tests {
 
         let com = bf.commit(&randomcoeffs);
 
-        let mut evals = randomcoeffs.iter().map(|el| field.clone_el(el)).collect_vec();
-        coeffs_to_evals_inplace(&field, N, &mut evals);
+        let evals = coeffs_to_evals(&field, N, &randomcoeffs);
         let clonedz = z.iter().map(|el| field.clone_el(el)).collect_vec();
         let pfs = Transcript::new();
         let proof = bf.eval(&com, clonedz, field.clone_el(&y), Some(&randomcoeffs), Some(&evals), &pfs);
@@ -1012,11 +828,10 @@ mod tests {
         let c = 2;
 
         for k0 in [1, 4] {
-            let bf = BaseFoldPCS::<_, BaseFoldSumcheckDoubleEfficient<_>>::new(&field, N, k0, c, VREP);
+            let bf = BaseFoldPCS::<BaseFoldSumcheckDoubleEfficient<_>>::new(&field, N, k0, c, VREP);
 
             let randomcoeffs = gen_random(&field, &mut rng, 1 << N);
-            let mut evals = randomcoeffs.iter().map(|el| field.clone_el(el)).collect_vec();
-            coeffs_to_evals_inplace(&field, N, &mut evals);
+            let evals = coeffs_to_evals(&field, N, &randomcoeffs);
             let wevals = gen_random(&field, &mut rng, 1 << N);
             let w = MultilinearBasisEvals::new(&field, &wevals);
             let sigma = sum_over_hypercube_withscalars(&field, wevals.iter(), evals.iter());
@@ -1053,6 +868,19 @@ mod tests {
             assert!(bf.weighted_verify(&com, vec![(&w, sigma)], &randomcoeffs, proof, &vfs));
         }
     }
+
+    #[test]
+    fn test_basefold_config_soundness() {
+        for (logsize, delta, expected) in [
+            (9, 0.801, 224),
+            (10, 0.788, 228),
+            (11, 0.775, 233),
+        ] {
+            let cfg = BaseFoldConfig::for_soundness_from_distance(
+                127.3, 2 * logsize, 64, 8, delta, 100.0);
+            assert_eq!(cfg, BaseFoldConfig::basefold_100bit(logsize));
+            assert_eq!(cfg.vrep, expected);
+        }
+    }
     
 }
-

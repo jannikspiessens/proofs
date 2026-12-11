@@ -26,5 +26,4 @@ pub mod lattice;
 
 
 pub type FSRng = rand::rngs::StdRng;
-// pub type FSRng = rand::rngs::ThreadRng;
 

@@ -115,6 +115,7 @@ pub struct MultilinearBasisIter<'a, R>
 {
     mb: MultilinearBasis<'a, R>,
     ind: usize,
+    size: usize,
     // omz[i] = 1 - z_i
     omz: Vec<El<R>>,
     // suffix[l] = prod_{i >= l} eq(z_i, b_i) for the current b, so suffix[0] = eq(z, b)
@@ -130,8 +131,9 @@ impl<'a, R> MultilinearBasisIter<'a, R>
 
     fn from_basis(mb: MultilinearBasis<'a, R>) -> Self {
         let ring = mb.ring;
+        let size = 1 << mb.z.len();
         let omz = mb.z.iter().map(|zi| ring.sub_ref_snd(ring.one(), zi)).collect();
-        let mut res = Self { mb, ind: 0, omz, suffix: Vec::new() };
+        let mut res = Self { mb, ind: 0, size, omz, suffix: Vec::new() };
         res.reset();
         res
     }
@@ -156,6 +158,7 @@ impl<'a, R> Clone for MultilinearBasisIter<'a, R>
         Self {
             mb: MultilinearBasis::new(ring, self.mb.z),
             ind: self.ind,
+            size: self.size,
             omz: self.omz.iter().map(|el| ring.clone_el(el)).collect(),
             suffix: self.suffix.iter().map(|el| ring.clone_el(el)).collect()
         }
@@ -170,13 +173,12 @@ impl<'a, R> Iterator for MultilinearBasisIter<'a, R>
 
     fn next(&mut self) -> Option<Self::Item> {
         let ring = self.mb.ring;
-        let size = 1 << self.mb.z.len();
-        if self.ind == size {
+        if self.ind == self.size {
             return None;
         }
         let res = ring.clone_el(&self.suffix[0]);
         self.ind += 1;
-        if self.ind < size {
+        if self.ind < self.size {
             // b + 1 sets bit j and clears the bits below it, so only their factors change
             let j = self.ind.trailing_zeros() as usize;
             self.suffix[j] = ring.mul_ref(&self.suffix[j + 1], &self.mb.z[j]);
@@ -222,8 +224,9 @@ pub trait MultilinearWeight<R: RingStore> {
 }
 
 // the default of MultilinearWeight::scalar_pairs: the two halves of the table of w(., r)
-fn scalar_pairs_from_table<'w, R: RingStore + 'w, W: MultilinearWeight<R> + ?Sized>(w: &'w W,
-    r: &[El<R>]) -> Box<dyn Iterator<Item = (El<R>, El<R>)> + 'w>
+fn scalar_pairs_from_table<'w, R, W>(w: &'w W, r: &[El<R>])
+    -> Box<dyn Iterator<Item = (El<R>, El<R>)> + 'w>
+    where R: RingStore + 'w, W: MultilinearWeight<R> + ?Sized
 {
     let ring = w.ring();
     let half = 1 << (w.varcount() - r.len()).saturating_sub(1);
@@ -442,7 +445,12 @@ pub fn evalscalars_to_coeffscalars<'a, R>(ring: &'a R, logsize: usize, scalars: 
 }
 
 
-// TODO: make ref versions of these?
+pub fn coeffs_to_evals<R: RingStore>(ring: &R, logsize: usize, coeffs: &[El<R>]) -> Vec<El<R>> {
+    let mut res = coeffs.iter().map(|el| ring.clone_el(el)).collect::<Vec<_>>();
+    coeffs_to_evals_inplace(ring, logsize, &mut res);
+    res
+}
+
 pub fn coeffs_to_evals_inplace<R: RingStore>(ring: &R, logsize: usize, coeffs: &mut [El<R>]) {
     debug_assert!(coeffs.len() == 1 << logsize);
     (1..=logsize).for_each(|i| {
@@ -453,6 +461,12 @@ pub fn coeffs_to_evals_inplace<R: RingStore>(ring: &R, logsize: usize, coeffs: &
             r.iter_mut().zip(l).for_each(|(ri, li)| ring.add_assign_ref(ri, li));
         });
     });
+}
+
+pub fn evals_to_coeffs<R: RingStore>(ring: &R, logsize: usize, evals: &[El<R>]) -> Vec<El<R>> {
+    let mut res = evals.iter().map(|el| ring.clone_el(el)).collect::<Vec<_>>();
+    evals_to_coeffs_inplace(ring, logsize, &mut res);
+    res
 }
 
 pub fn evals_to_coeffs_inplace<R: RingStore>(ring: &R, logsize: usize, evals: &mut [El<R>]) {
@@ -648,8 +662,7 @@ mod tests {
 
         let N = 5;
         let coeffs = gen_random(&field, &mut rng, 1 << N);
-        let mut evals = coeffs.iter().map(|el| field.clone_el(el)).collect::<Vec<_>>();
-        coeffs_to_evals_inplace(&field, N, &mut evals);
+        let evals = coeffs_to_evals(&field, N, &coeffs);
 
         // also at points with zero and one entries
         let mut at = gen_random(&field, &mut rng, N);

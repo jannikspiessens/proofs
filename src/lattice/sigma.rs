@@ -16,7 +16,7 @@ use crate::{
     },
     lattice::{gen_infbnd, gen_vector_dgauss, gen_vector_latrejsampl, norm2, RejSamplModes},
     util::{
-        gen_vector, gen_random, ZZbig, fiatshamir::FiatShamirSim,
+        gen_vector, gen_random, ZZbig, fiatshamir::BCSSim,
         matmul::{MatrixMul, SparseMatrixMul, DenseMatrixMul},
     }
 };
@@ -260,7 +260,7 @@ pub struct LatSigma<'a, R, MM1, MMm, const N: usize>
     where R: ABDLOPRingTrait<N>, MM1: MatrixMul<R = R::BaseRing>, MMm: MatrixMul<R = R::BaseRing>
 {
     cs: ABDLOP<'a, R, N>,
-    fs: RefCell<FiatShamirSim<FSRng>>,
+    fs: RefCell<BCSSim<FSRng>>,
     gamma: (Option<f64>, f64),
     challbnd: El<BigIntRing>, // TODO: add more general distributions besides inf bounds
     rsmode: RejSamplModes,
@@ -277,7 +277,7 @@ impl<'a, R, MM1, MMm, const N: usize> LatSigma<'a, R, MM1, MMm, N>
 
     pub fn abdlop(&self) -> &ABDLOP<'a, R, N> { &self.cs }
 
-    pub fn get_fs(&self) -> &RefCell<FiatShamirSim<FSRng>> { &self.fs }
+    pub fn get_fs(&self) -> &RefCell<BCSSim<FSRng>> { &self.fs }
 
     fn get_sigma(&self, part: ABDLOPparts) -> f64 {
         ZZbig.to_float_approx(&self.challbnd) * (match part {
@@ -315,7 +315,7 @@ impl<'a, R, MM1, MMm, const N: usize> LatSigma<'a, R, MM1, MMm, N>
         rsmode: RejSamplModes
     ) -> Self {
         assert!(!cs.has_ajtai() || gamma.0.is_some());
-        let fs = RefCell::new(FiatShamirSim::<FSRng>::new());
+        let fs = RefCell::new(BCSSim::<FSRng>::new());
         Self { cs, fs, gamma, challbnd, rsmode,
             linrel: RefCell::new(LatSigmaLinRel::empty()),
             precomp: RefCell::new(LatSigmaPrecomp::empty()),
@@ -413,11 +413,11 @@ impl<'a, R, MM1, const N: usize> LatSigma<'a, R, MM1, SparseMatrixMul<'a, R::Bas
             println!("LatSigma:   Computing v...");
             let tmpv = RmNTT.map(|x| {
                 let By2unwr = By2.as_ref().unwrap();
-                x.mul(By2unwr).pop().unwrap()
+                x.mulit(By2unwr).next().unwrap()
             });
             if let Some(R1NTTunwr) = R1NTT {
                 let y1unwr = y1.as_ref().unwrap();
-                let R1y1 = R1NTTunwr.mul(y1unwr).pop().unwrap();
+                let R1y1 = R1NTTunwr.mulit(y1unwr).next().unwrap();
                 let resv = tmpv.map_or(
                     self.ring().negate(self.ring().clone_el(&R1y1)),
                     |RmBy2| self.ring().sub_ref_snd(RmBy2, &R1y1)
@@ -535,7 +535,7 @@ impl<'a, R, MM1, const N: usize> LatSigma<'a, R, MM1, SparseMatrixMul<'a, R::Bas
                 let mut tmp = com[m1..(m1+Rm.columns())].iter()
                     .map(|el| ring.clone_el(el)).collect_vec();
                 ring.ntt_vec(&mut tmp);
-                ring.sub(uNTT, Rm.mul(&tmp).pop().unwrap())
+                ring.sub(uNTT, Rm.mulit(&tmp).next().unwrap())
             } else { uNTT });
             
             let lhs2 = if let Some(Rm) = RmNTT.as_ref() {
@@ -546,7 +546,7 @@ impl<'a, R, MM1, const N: usize> LatSigma<'a, R, MM1, SparseMatrixMul<'a, R::Bas
             } else { lhs1 };
 
             let lhs3 = if let Some(R1) = R1NTT.as_ref() {
-                ring.sub(lhs2, R1.mul(z1.as_ref().unwrap()).pop().unwrap())
+                ring.sub(lhs2, R1.mulit(z1.as_ref().unwrap()).next().unwrap())
             } else { lhs2 };
 
             if !ring.eq_el(&lhs3, proof.vneg.as_ref().unwrap()) { return false }

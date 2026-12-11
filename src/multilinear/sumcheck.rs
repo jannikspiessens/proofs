@@ -1,5 +1,4 @@
 use std::cell::{Ref, RefCell};
-use itertools::Itertools;
 use tracing::instrument;
 
 use feanor_math::ring::{El, RingBase, RingStore, RingExtension};
@@ -12,7 +11,7 @@ use feanor_math::rings::multivariate::{
     multivariate_impl::MultivariatePolyRingImpl
 };
 
-use crate::util::fiatshamir::{Transcript, ring_els_to_bytes};
+use crate::util::{get_lagrange_polys_at_parts, fiatshamir::{Transcript, ring_els_to_bytes}};
 use crate::multilinear::{
     MultilinearWeight,
     sum_over_hypercube, evaluate_at_fromevals_inplace,
@@ -20,36 +19,39 @@ use crate::multilinear::{
 };
 
 
-// M is the number additional evaluation points besides (0, 1)
-pub struct PolyEvals<F: RingStore<Type: Field>, const M: usize>
+// Linear extrapolation of a degree-1 polynomial from its evaluations at 0 and 1 to `point`.
+#[inline]
+pub fn extrapolate_linear<F: RingStore<Type: Field>>(field: &F, at_zero: &El<F>, at_one: &El<F>,
+    point: i32) -> El<F>
+{
+    match point {
+        0 => field.clone_el(at_zero),
+        1 => field.clone_el(at_one),
+        -1 => field.sub_ref_snd(field.get_ring().mul_int_ref(at_zero, 2), at_one),
+        2 => field.sub_ref_snd(field.get_ring().mul_int_ref(at_one, 2), at_zero),
+        _ => field.add_ref_fst(at_zero, field.mul(field.sub_ref(at_one, at_zero),
+            field.int_hom().map(point)))
+    }
+}
+
+// M is the number of additional evaluation points besides (0, 1)
+pub struct SumcheckMessage<F: RingStore<Type: Field>, const M: usize>
 {
     eval01: [El<F>; 2],
     points: [i32; M],
     evals: [El<F>; M],
 }
 
-impl<'a, F: RingStore<Type: Field>, const M: usize> PolyEvals<F, M>
+impl<'a, F: RingStore<Type: Field>, const M: usize> SumcheckMessage<F, M>
 {
     pub fn new(eval01: [El<F>; 2], points: [i32; M], evals: [El<F>; M]) -> Self
     {
         Self { eval01, points, evals }
     }
 
-    fn degone_at_negone(field: &F, atzero: &El<F>, atone: &El<F>) -> El<F> {
-        field.sub_ref_snd(field.get_ring().mul_int_ref(atzero, 2), atone)
-    }
-    
-    fn at_zero(&self) -> &El<F> {
-        &self.eval01[0]
-    }
-
     // all evaluations, at 0, 1 and the other points, i.e. the message of the prover
     pub fn values(&self) -> impl Iterator<Item = &El<F>> {
         self.eval01.iter().chain(self.evals.iter())
-    }
-
-    fn at_one(&self) -> &El<F> {
-        &self.eval01[1]
     }
 
     pub fn at(&self, field: &F, int: i32) -> El<F> {
@@ -63,16 +65,6 @@ impl<'a, F: RingStore<Type: Field>, const M: usize> PolyEvals<F, M>
         }
     }
 
-    #[instrument(skip_all)]
-    pub fn degone_at(&self, field: &F, int: i32) -> El<F> {
-        debug_assert!(M == 0);
-        match int {
-            -1 => PolyEvals::<F, M>::degone_at_negone(field, self.at_zero(), self.at_one()),
-            2 => PolyEvals::<F, M>::degone_at_negone(field, self.at_one(), self.at_zero()),
-            _ => self.at(field, int)
-        }
-    }
-
     pub fn get_points(&self) -> impl Iterator<Item = &i32> {
         [0, 1].iter().chain(self.points.iter())
     }
@@ -81,26 +73,8 @@ impl<'a, F: RingStore<Type: Field>, const M: usize> PolyEvals<F, M>
         self.eval01.iter().chain(self.evals.iter())
     }
 
-    pub fn get_lagrange_polys_at(field: &F, a: &El<F>, points: &[&i32])
-        -> impl Iterator<Item = El<F>>
-    {
-        let inthom = field.int_hom();
-        (0..(M+2)).map(move |i| {
-            let (nom, invdenom) = points.iter().enumerate().fold(
-                (field.one(), 1),
-                |(nomacc, invdenomacc), (j, p)| if j != i {(
-                    field.mul(nomacc, field.sub_ref_fst(a, inthom.map_ref(p))),
-                    invdenomacc * (points[i] - *p)
-                )} else { (nomacc, invdenomacc) }
-            );
-            field.div(&nom, &inthom.map(invdenom))
-        })
-    }
-
     pub fn interp(&self, field: &F, a: &El<F>) -> El<F> {
-        let points = self.get_points().collect_vec();
-        // TODO: this is collecting every iteration of sumcheck
-        let lagr = PolyEvals::<F, M>::get_lagrange_polys_at(field, a, &points);
+        let lagr = get_lagrange_polys_at_parts(field, a, &[0, 1], &self.points);
         self.get_evals().zip(lagr).fold(field.zero(), |acc, (e, l)|
             field.add(acc, field.mul_ref_fst(e, l))
         )
@@ -111,7 +85,7 @@ impl<'a, F: RingStore<Type: Field>, const M: usize> PolyEvals<F, M>
     }
 
     pub fn clone(&self, field: &F) -> Self {
-        PolyEvals::new(
+        SumcheckMessage::new(
             core::array::from_fn(|i| field.clone_el(&self.eval01[i])),
             self.points.clone(),
             core::array::from_fn(|i| field.clone_el(&self.evals[i]))
@@ -151,7 +125,7 @@ pub trait SumcheckBase<const D: usize>
 // the transcript of the prover: one round polynomial per round, and the final evaluations of the
 // workspaces
 pub struct SumcheckProof<F: RingStore<Type: Field>, const M: usize> {
-    pub msgs: Vec<PolyEvals<F, M>>,
+    pub msgs: Vec<SumcheckMessage<F, M>>,
     pub claimed: Vec<El<F>>
 }
 
@@ -208,7 +182,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
 
     #[instrument(skip_all)]
     fn compute_round(&self, challs: &[El<SCF<Self,D,N>>],
-        sum: Option<El<SCF<Self,D,N>>>) -> PolyEvals<SCF<Self,D,N>, {D - 1}>
+        sum: Option<El<SCF<Self,D,N>>>) -> SumcheckMessage<SCF<Self,D,N>, {D - 1}>
     {
         let field = self.get_base().field();
         let i = challs.len();
@@ -250,11 +224,8 @@ pub trait Sumcheck<const D: usize, const N: usize>
         let weight = self.get_base().get_weight();
         let mut pairs = weight.as_ref().map(|w| w.scalar_pairs(challs));
         (0..half).for_each(|j| {
-            let sci = pairs.as_mut().map(|it| {
-                let (sczi, scoi) = it.next().unwrap();
-                PolyEvals::<_, 0>::new([sczi, scoi], [], [])
-            });
-            let (sczi, scoi) = sci.as_ref().map_or((&one, &one), |sc| (sc.at_zero(), sc.at_one()));
+            let sci = pairs.as_mut().map(|it| it.next().unwrap());
+            let (sczi, scoi) = sci.as_ref().map_or((&one, &one), |(z, o)| (z, o));
 
             if !TE {
                 (0..N).for_each(|k| tmpz[k] = evalchalls(k, j)) ;
@@ -268,15 +239,13 @@ pub trait Sumcheck<const D: usize, const N: usize>
                     core::array::from_fn(|k| if TE { &wsref[k][j+half] } else { &tmpo[k] }), scoi));
             }
 
-            // NOTE: initializing the PolyEvals objects here is slower since blocks inlining?
-            other_evals.iter_mut().zip(other_points.iter()).for_each(|(eval, point)| {
-                let wspi: [_; N] = core::array::from_fn(|k| PolyEvals::new(
-                        if TE { core::array::from_fn(|l| field.clone_el(&wsref[k][j+l*half])) }
-                        else { [ field.clone_el(&tmpz[k]), field.clone_el(&tmpo[k]) ] },
-                    [], []).degone_at(field, *point)
-                );
-                debug_assert!(wspi.len() == N);
-                let scp = sci.as_ref().map(|sc| sc.degone_at(field, *point));
+            other_evals.iter_mut().zip(other_points.iter()).for_each(|(eval, &point)| {
+                let wspi: [_; N] = core::array::from_fn(|k| if TE {
+                    extrapolate_linear(field, &wsref[k][j], &wsref[k][j + half], point)
+                } else {
+                    extrapolate_linear(field, &tmpz[k], &tmpo[k], point)
+                });
+                let scp = sci.as_ref().map(|(z, o)| extrapolate_linear(field, z, o, point));
                 field.add_assign(eval, Self::compute_term(field,
                     core::array::from_fn(|k| &wspi[k]), scp.as_ref().unwrap_or(&one)
                 ))
@@ -284,7 +253,7 @@ pub trait Sumcheck<const D: usize, const N: usize>
         });
 
         hone = if let Some(sum) = sum { field.sub_ref_snd(sum, &hzero) } else { hone };
-        PolyEvals::new([hzero, hone], other_points, other_evals)
+        SumcheckMessage::new([hzero, hone], other_points, other_evals)
     }
 
     // the prover: runs all rounds, drawing the challenges from the base, and returns these with
@@ -493,7 +462,7 @@ impl<'a, F> Sumcheck<2, 2> for ProductSumcheck<'a, F>
 
 pub fn sumcheck_sum<F, const M: usize>(mpolyring: &MultivariatePolyRingImpl<F>,
     poly: &El<MultivariatePolyRingImpl<F>>, freevarind: usize, otherevalpoints: [i32; M])
-    -> PolyEvals<F,M>
+    -> SumcheckMessage<F,M>
     where F: FieldStore<Type: Field>
 {
     assert!(mpolyring.appearing_indeterminates(poly).into_iter().all(|(varind, _)| varind <= freevarind));
@@ -512,7 +481,7 @@ pub fn sumcheck_sum<F, const M: usize>(mpolyring: &MultivariatePolyRingImpl<F>,
     let c0 = sum_over_hypercube(mpolyring, poly, freevarind, &makesuffix(field.zero()));
     let c1 = sum_over_hypercube(mpolyring, poly, freevarind, &makesuffix(field.one()));
 
-    PolyEvals::new([c0, c1], otherevalpoints, core::array::from_fn(|i|
+    SumcheckMessage::new([c0, c1], otherevalpoints, core::array::from_fn(|i|
         sum_over_hypercube(mpolyring, poly, freevarind,
             &makesuffix(field.int_hom().map_ref(&otherevalpoints[i])))
     ))

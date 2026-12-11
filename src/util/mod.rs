@@ -3,6 +3,8 @@ use std::ops::Bound::{Included, Excluded};
 use rand::Rng;
 
 use feanor_math::integer::BigIntRing;
+use feanor_math::field::{Field, FieldStore};
+use feanor_math::homomorphism::Homomorphism;
 use feanor_math::ring::{El, RingStore, RingExtension};
 use feanor_math::divisibility::{DivisibilityRing, DivisibilityRingStore};
 use feanor_math::rings::finite::{FiniteRingStore, FiniteRing};
@@ -126,6 +128,37 @@ pub fn test_rot<R: RingStore>(ring: &R, inp: &Vec<El<R>>, out: &Vec<El<R>>, by: 
     assert!((0..inp.len()).all(|i| ring.eq_el(&inp[i], &out[(i+by)%out.len()])))
 }
 
+
+// Lagrange basis polynomials for the concatenation of `first` and `rest` evaluated at `a`,
+// without allocating a combined slice.
+pub fn get_lagrange_polys_at_parts<'a, F: RingStore<Type: Field>>(field: &'a F, a: &'a El<F>,
+    first: &'a [i32], rest: &'a [i32]) -> impl Iterator<Item = El<F>> + 'a
+{
+    let inthom = field.int_hom();
+    let len = first.len() + rest.len();
+    let at = move |k: usize| if k < first.len() { first[k] } else { rest[k - first.len()] };
+    (0..len).map(move |i| {
+        let pi = at(i);
+        let (nom, invdenom) = (0..len).fold(
+            (field.one(), 1),
+            |(nomacc, invdenomacc), j| if j != i {
+                let pj = at(j);
+                (
+                    field.mul(nomacc, field.sub_ref_fst(a, inthom.map(pj))),
+                    invdenomacc * (pi - pj)
+                )
+            } else { (nomacc, invdenomacc) }
+        );
+        field.div(&nom, &inthom.map(invdenom))
+    })
+}
+
+// Lagrange basis polynomials for `points` evaluated at `a`
+pub fn get_lagrange_polys_at<'a, F: RingStore<Type: Field>>(field: &'a F, a: &'a El<F>, points: &'a [i32])
+    -> impl Iterator<Item = El<F>> + 'a
+{
+    get_lagrange_polys_at_parts(field, a, points, &[])
+}
 
 pub fn contains_range<A>(this: Range<usize>, other: &A) -> bool
     where A: RangeBounds<usize>

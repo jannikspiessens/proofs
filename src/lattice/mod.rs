@@ -14,7 +14,7 @@ use feanor_math::ordered::OrderedRingStore;
 
 use crate::{
     FSRng,
-    util::{gen_vector, ZZbig, fiatshamir::FiatShamirSim}
+    util::{gen_vector, ZZbig, fiatshamir::BCSSim}
 };
 
 
@@ -88,7 +88,7 @@ pub fn rejsamplrep(gamma: f64, rsmode: RejSamplModes) -> f64 {
 
 // TODO: implement the second version of rej sampl
 pub fn gen_vector_latrejsampl<R, RNG, const N: usize>(ring: &R,
-    mut rng: RNG, fs: &mut FiatShamirSim<FSRng>,
+    mut rng: RNG, fs: &mut BCSSim<FSRng>,
     challbnd: &El<BigIntRing>, gamma: [f64; N], sigma: [f64; N], rsmode: RejSamplModes,
     y: [&[El<R>]; N], s: [&[El<R>]; N] // TODO: take y as iterators?
 ) -> ([Vec<El<R>>; N], usize)

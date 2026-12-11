@@ -5,8 +5,7 @@ use feanor_math::rings::multivariate::{
     MultivariatePolyRing,
 };
 use crate::{
-    codes::DFC,
-    util::{CoeffRing, Coeff, fiatshamir::Transcript},
+    util::{CoeffRing, Coeff, fiatshamir::{Transcript, Root}},
     multilinear::MultilinearWeight
 };
 
@@ -18,14 +17,16 @@ pub mod abdlop;
 
 
 // Default
-pub type DPCS<'a, F> = crate::commit::basefold::BaseFoldPCS<'a, DFC<'a, F>,
+pub type DPCS<'a, F> = crate::commit::basefold::BaseFoldPCS<'a,
     crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<'a, F>
 >;
 
 
 pub trait Proof {}
 
-pub trait Commitment {}
+pub trait Commitment {
+    fn root(&self) -> &Root;
+}
 
 // the provers and verifiers draw their challenges from the Transcript of their run (see
 // Transcript), which the caller starts and passes on, and which they advance
@@ -36,6 +37,8 @@ pub trait MultilinearPCS<'a> {
     type P: Proof;
 
     fn polyring(&self) -> &Self::Poly;
+
+    fn proofsize(&self) -> usize;
 
     fn coeffring<'b>(&'b self) -> &'b CoeffRing<Self::Poly>
         where 'a: 'b
@@ -63,6 +66,39 @@ pub trait MultilinearPCS<'a> {
 }
 
 
+// the combination coefficients of n constraints: one, followed by gamma^j for j in 1..n, where
+// the fresh gamma is only drawn from fs if n > 1
+pub fn get_combination_challenge<R>(ring: &R, n: usize, fs: &Transcript) -> Vec<El<R>>
+    where R: RingStore<Type: FiniteRing>
+{
+    if n <= 1 {
+        return (0..n).map(|_| ring.one()).collect();
+    }
+    let gamma = fs.challenge(ring);
+    (0..n).scan(ring.one(), |acc, _| {
+        let res = ring.clone_el(acc);
+        ring.mul_assign_ref(acc, &gamma);
+        Some(res)
+    }).collect()
+}
+
+// draws the combination coefficients c_j of the constraints, and returns the combined sum
+// sum_j c_j sigma_j together with the weights w_j and their coefficients c_j, which replace
+// the sigma_j in place
+pub fn combine_constraints<'c, R>(ring: &R,
+    mut constraints: Vec<(&'c dyn MultilinearWeight<R>, El<R>)>, fs: &Transcript)
+    -> (El<R>, Vec<(&'c dyn MultilinearWeight<R>, El<R>)>)
+    where R: RingStore<Type: FiniteRing>
+{
+    let coeffs = get_combination_challenge(ring, constraints.len(), fs);
+    let mut sum = ring.zero();
+    constraints.iter_mut().zip(coeffs).for_each(|((_, sigma), c)| {
+        ring.add_assign(&mut sum, ring.mul_ref(&c, sigma));
+        *sigma = c;
+    });
+    (sum, constraints)
+}
+
 // a PCS that also proves linear constraints sum_b p(b) w(b) = sigma for multilinear weights w (see
 // MultilinearWeight), of which MultilinearPCS::eval and verify are the case w = eq_z. Several
 // constraints (w_j, sigma_j) are combined with the coefficients of get_combination_challenge
@@ -79,39 +115,18 @@ pub trait WeightedMultilinearPCS<'a>: MultilinearPCS<'a> {
         poly: &[Coeff<Self::Poly>], proof: Self::P, fs: &Transcript) -> bool
         where <CoeffRing<Self::Poly> as RingStore>::Type: SerializableElementRing;
 
-    // the combination coefficients of n constraints: one, followed by gamma^j for j in 1..n, where
-    // the fresh gamma is only drawn from fs if n > 1
     fn get_combination_challenge(&self, n: usize, fs: &Transcript) -> Vec<Coeff<Self::Poly>>
         where <CoeffRing<Self::Poly> as RingStore>::Type: FiniteRing
     {
-        let ring = self.coeffring();
-        if n <= 1 {
-            return (0..n).map(|_| ring.one()).collect();
-        }
-        let gamma = fs.challenge(ring);
-        (0..n).scan(ring.one(), |acc, _| {
-            let res = ring.clone_el(acc);
-            ring.mul_assign_ref(acc, &gamma);
-            Some(res)
-        }).collect()
+        get_combination_challenge(self.coeffring(), n, fs)
     }
 
-    // draws the combination coefficients c_j of the constraints, and returns the combined sum
-    // sum_j c_j sigma_j together with the weights w_j and their coefficients c_j, which replace
-    // the sigma_j in place
     fn combine_constraints<'c>(&self,
-        mut constraints: Vec<(&'c dyn MultilinearWeight<CoeffRing<Self::Poly>>, Coeff<Self::Poly>)>,
+        constraints: Vec<(&'c dyn MultilinearWeight<CoeffRing<Self::Poly>>, Coeff<Self::Poly>)>,
         fs: &Transcript)
         -> (Coeff<Self::Poly>, Vec<(&'c dyn MultilinearWeight<CoeffRing<Self::Poly>>, Coeff<Self::Poly>)>)
         where <CoeffRing<Self::Poly> as RingStore>::Type: FiniteRing
     {
-        let ring = self.coeffring();
-        let coeffs = self.get_combination_challenge(constraints.len(), fs);
-        let mut sum = ring.zero();
-        constraints.iter_mut().zip(coeffs).for_each(|((_, sigma), c)| {
-            ring.add_assign(&mut sum, ring.mul_ref(&c, sigma));
-            *sigma = c;
-        });
-        (sum, constraints)
+        combine_constraints(self.coeffring(), constraints, fs)
     }
 }

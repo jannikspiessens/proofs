@@ -10,10 +10,10 @@ use feanor_math::rings::finite::FiniteRing;
 use feanor_math::serialization::SerializableElementRing;
 
 use crate::{
-    codes::foldablecodes::RSFoldableCode,
     commit::{
         MultilinearPCS,
         basefold::{
+            BaseFoldConfig,
             BaseFoldPCS,
             BaseFoldSumcheck
         },
@@ -23,7 +23,7 @@ use crate::{
     multilinear::{
         sumcheck::{Sumcheck, SumcheckBase, SumcheckProof, ProductSumcheck, ProductSumcheckBase},
         MultilinearBasis, MultilinearBasisIter, MultilinearWeight,
-        evals_to_coeffs_inplace, evaluate_at_fromevals
+        evals_to_coeffs, evaluate_at_fromevals
     }
 };
 
@@ -51,28 +51,25 @@ pub struct SpartanProof<'a, PCS: MultilinearPCS<'a>>
     pub opening: PCS::P
 }
 
-impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, BSC>>
     where F: RingStore + Clone, F::Type: Field + FiniteRing + SerializableElementRing,
           BSC: BaseFoldSumcheck<'a>, <BSC as Sumcheck<2,1>>::SCB: SumcheckBase<2, F = F>
 {
     pub fn new_extra(field: &'a F, z: Vec<El<F>>, r1cs: R1CS<'a, F>,
-        zA: Vec<El<F>>, zB: Vec<El<F>>, zC: Vec<El<F>>, ver_rep: Option<usize>) -> Self
+        zA: Vec<El<F>>, zB: Vec<El<F>>, zC: Vec<El<F>>, cfg: Option<BaseFoldConfig>) -> Self
     {
         assert!(z.len().is_power_of_two());
         let vc_cols = z.len().ilog2() as usize;
 
-        // TODO: set reasonable parameters here
-        let k0 = 1;
-        let c = 8;
-
-        let pcs = BaseFoldPCS::<'a, RSFoldableCode<'a, F>, BSC>
-            ::new(field, vc_cols, k0, c, ver_rep);
+        let pcs = match cfg {
+            Some(c) => BaseFoldPCS::<'a, BSC>::from_config(field, vc_cols, c),
+            None => BaseFoldPCS::<'a, BSC>::new(field, vc_cols, 1, 8, None)
+        };
 
         // NOTE: if none then we do not intend on actually computing the pcs at the end
-        let (zcoeff, com) = if ver_rep.is_some() {
+        let (zcoeff, com) = if cfg.is_some() {
             // TODO: avoid clone here?
-            let mut zcoeff = z.iter().map(|el| field.clone_el(el)).collect_vec();
-            evals_to_coeffs_inplace(field, vc_cols, &mut zcoeff);
+            let zcoeff = evals_to_coeffs(field, vc_cols, &z);
             let com = pcs.commit(&zcoeff);
             (Some(zcoeff), Some(com))
         } else {(None, None)};
@@ -90,12 +87,12 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
         }
     }
 
-    pub fn new(ring: &'a F, z: Vec<El<F>>, r1cs: R1CS<'a, F>, ver_rep: usize) -> Self
+    pub fn new(ring: &'a F, z: Vec<El<F>>, r1cs: R1CS<'a, F>, cfg: BaseFoldConfig) -> Self
     {
         let zA = r1cs.A.mul(&z);
         let zB = r1cs.B.mul(&z);
         let zC = r1cs.C.mul(&z);
-        SpartanPIOP::new_extra(ring, z, r1cs, zA, zB, zC, Some(ver_rep))
+        SpartanPIOP::new_extra(ring, z, r1cs, zA, zB, zC, Some(cfg))
     }
 
     pub fn proofsize(&'a self) -> usize {
@@ -174,19 +171,19 @@ impl<'a, PCS> SpartanPIOP<'a, PCS>
     }
 }
 
-impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, BSC>>
     where F: RingStore + Clone, F::Type: Field + FiniteRing + SerializableElementRing,
           BSC: BaseFoldSumcheck<'a>, <BSC as Sumcheck<2,1>>::SCB: SumcheckBase<2, F = F>
 {
     pub fn random<RNG: Rng>(field: &'a F, mut rng: RNG,
-        vc: usize, vcrows: usize, ver_rep: usize) -> Self
+        vc: usize, vcrows: usize, cfg: BaseFoldConfig) -> Self
     {
         let mut z = gen_random(field, &mut rng, 1 << vc);
         while z.iter().all(|zi| field.is_zero(zi)) {
             z = gen_random(field, &mut rng, 1 << vc);
         }
         let (r1cs, zA, zB, zC) = R1CS::random_from(field, rng, &z, 1 << vcrows);
-        SpartanPIOP::new_extra(field, z, r1cs, zA, zB, zC, Some(ver_rep))
+        SpartanPIOP::new_extra(field, z, r1cs, zA, zB, zC, Some(cfg))
     }
 
     // the prover: the rowcheck, which leaves the claims on zA, zB and zC at rX; the lincheck of a
@@ -195,7 +192,7 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
     // fs of the prover, from which the verifier replays them with its own
     #[instrument(skip_all)]
     pub fn prove(&'a self, fs: &Transcript)
-        -> SpartanProof<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+        -> SpartanProof<'a, BaseFoldPCS<'a, BSC>>
     {
         let field = self.field();
 
@@ -223,14 +220,14 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
     // the verifier: replays the challenges of the prover, checks both sumchecks, the claim on M
     // against the R1CS, and the opening of z (as BlindSpartanPIOP::verify)
     #[instrument(skip_all)]
-    pub fn verify(&'a self, proof: SpartanProof<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>,
+    pub fn verify(&'a self, proof: SpartanProof<'a, BaseFoldPCS<'a, BSC>>,
         fs: &Transcript) -> bool
     {
         let field = self.field();
 
         self.absorb_statement(fs);
         let rowbase = SpartanRowcheckBase::for_piop(self, fs);
-        let Some((rX, v)) = SpartanRowcheck::<BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
+        let Some((rX, v)) = SpartanRowcheck::<BaseFoldPCS<'a, BSC>>
             ::verify(&rowbase, field.zero(), &proof.rowcheck) else { return false };
         let [rA, rB, rC] = Self::draw_combination(&rowbase, 0);
 
@@ -261,7 +258,7 @@ impl<'a, F, BSC> SpartanPIOP<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>
     // the challenges rA, rB and rC of the combination of the claims of the rowcheck, 2^k each, one
     // per s in {0,1}^k for a rowcheck that stops k rounds early and leaves the claims at (s, rX)
     // (as in get_M); k = 0 here, and k = log P for the blind rowcheck
-    pub fn draw_combination(base: &SpartanRowcheckBase<'a, BaseFoldPCS<'a, RSFoldableCode<'a, F>, BSC>>,
+    pub fn draw_combination(base: &SpartanRowcheckBase<'a, BaseFoldPCS<'a, BSC>>,
         k: usize) -> [Vec<El<F>>; 3]
     {
         core::array::from_fn(|_| (0..(1 << k)).map(|_| base.get_challenge()).collect_vec())
@@ -373,7 +370,7 @@ mod tests {
     use feanor_math::rings::zn::ZnRingStore;
     use feanor_math::rings::zn::zn_64::Zn;
 
-    const VREP: usize = 100;
+    const CFG: BaseFoldConfig = BaseFoldConfig { k0: 1, c: 8, vrep: 100 };
 
     #[test]
     fn test_spartan() {
@@ -383,11 +380,11 @@ mod tests {
 
         let N = 14;
         
-        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_, RSFoldableCode<_>,
+        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_,
             crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<_>>>
             // crate::commit::basefold::BaseFoldSumcheckBasic<_, false>>>
             // crate::commit::basefold::BaseFoldSumcheckBasic<_, true>>>
-                = SpartanPIOP::random(&field, &mut rng, N, N+1, VREP);
+                = SpartanPIOP::random(&field, &mut rng, N, N+1, CFG);
 
         // the prover and the verifier each start their own transcript
         let proof = spartan.prove(&Transcript::new());
@@ -407,15 +404,15 @@ mod tests {
         let z = crate::util::gen_random(&field, &mut rng, 1 << N);
         let (r1cs, zA, zB, mut zC) = R1CS::random_from(&field, &mut rng, &z, 1 << N);
         field.add_assign(&mut zC[0], field.one());
-        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_, RSFoldableCode<_>,
+        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_,
             crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<_>>>
-                = SpartanPIOP::new_extra(&field, z, r1cs, zA, zB, zC, Some(VREP));
+                = SpartanPIOP::new_extra(&field, z, r1cs, zA, zB, zC, Some(CFG));
         let proof = spartan.prove(&Transcript::new());
         assert!(!spartan.verify(proof, &Transcript::new()));
 
-        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_, RSFoldableCode<_>,
+        let spartan: SpartanPIOP::<'_, BaseFoldPCS<'_,
             crate::commit::basefold::BaseFoldSumcheckDoubleEfficient<_>>>
-                = SpartanPIOP::random(&field, &mut rng, N, N, VREP);
+                = SpartanPIOP::random(&field, &mut rng, N, N, CFG);
         let pfs = Transcript::new();
         let mut proof = spartan.prove(&pfs);
         field.add_assign(&mut proof.lincheck.claimed[0], field.one());
